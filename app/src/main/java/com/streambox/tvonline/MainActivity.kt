@@ -1,13 +1,9 @@
 package com.streambox.tvonline
 
 import android.app.PictureInPictureParams
-import android.content.ActivityNotFoundException
-import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
-import android.widget.Toast
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -45,42 +41,29 @@ import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
 
-private data class DoramaCatalog(
-    val name: String,
-    val url: String,
-    val description: String
-)
+private const val DORAMA_CATEGORY = "🇰🇷 Корейские дорамы"
 
-private val doramaCatalogs = listOf(
-    DoramaCatalog(
-        "Rakuten Viki",
-        "https://www.viki.com/",
-        "Каталог азиатских сериалов. Проверьте язык субтитров и доступность в вашем регионе."
+// Публичные потоки из списка IPTV-ORG для России; адреса могут измениться.
+private val doramaIptvChannels = listOf(
+    TvChannel(
+        id = "iptv_dorama",
+        number = 5,
+        name = "Dorama",
+        category = DORAMA_CATEGORY,
+        streamUrl = "https://fs.uplink.kz/dorama/mono.m3u8?token=onlinetv",
+        epg = listOf(
+            EpgProgram("LIVE", "Dorama", "IPTV-эфир корейских сериалов", 50)
+        )
     ),
-    DoramaCatalog(
-        "Иви",
-        "https://www.ivi.ru/",
-        "Откройте поиск сервиса и проверьте корейские сериалы с русской озвучкой или субтитрами."
-    ),
-    DoramaCatalog(
-        "Кинопоиск",
-        "https://www.kinopoisk.ru/",
-        "Ищите корейские дорамы в каталоге и проверяйте доступные языковые дорожки."
-    ),
-    DoramaCatalog(
-        "Wink",
-        "https://wink.ru/",
-        "Проверьте каталог сериала и наличие русской озвучки или субтитров."
-    ),
-    DoramaCatalog(
-        "Okko",
-        "https://okko.tv/",
-        "Проверьте доступность корейских сериалов и русского перевода в каталоге."
-    ),
-    DoramaCatalog(
-        "KION",
-        "https://kion.ru/",
-        "Откройте каталог и проверьте языки озвучки и субтитров выбранной дорамы."
+    TvChannel(
+        id = "iptv_antenna_korean",
+        number = 6,
+        name = "ANTENNA Korean Cinema",
+        category = DORAMA_CATEGORY,
+        streamUrl = "https://live.antenna-tv.com/koreyskoe/index.m3u8",
+        epg = listOf(
+            EpgProgram("LIVE", "Korean Cinema", "IPTV-эфир корейского кино и сериалов", 50)
+        )
     )
 )
 
@@ -180,7 +163,7 @@ fun StreamBoxScreen(
                     "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8",
                     listOf(EpgProgram("14:00 - 15:00", "Как устроена Вселенная", "Документальный цикл", 40))
                 )
-            )
+            ) + doramaIptvChannels
         )
     }
 
@@ -409,9 +392,19 @@ fun StreamBoxScreen(
     }
 
     when {
-        // Отдельный каталог легальных сервисов с корейскими дорамами
+        // Отдельный экран IPTV-каналов с корейскими сериалами
         showDramas -> {
-            DoramaScreen(onBack = { showDramas = false })
+            DoramaScreen(
+                channels = channels.filter { it.category == DORAMA_CATEGORY },
+                onBack = { showDramas = false },
+                onWatch = { channel ->
+                    currentChannel = channel
+                    selectedCategory = DORAMA_CATEGORY
+                    searchQuery = ""
+                    statusText = "Подключение к IPTV: ${channel.name}"
+                    showDramas = false
+                }
+            )
         }
 
         // Отдельное меню выбора стран (полноэкранный экран)
@@ -592,7 +585,7 @@ fun StreamBoxScreen(
                             },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("🇰🇷 Дорамы")
+                            Text("🇰🇷 IPTV")
                         }
                     }
                     Spacer(modifier = Modifier.height(4.dp))
@@ -797,11 +790,13 @@ fun CountriesScreen(
     }
 }
 
-/** Экран с переходами на официальные каталоги сериалов. */
+/** Экран IPTV-потоков с корейскими сериалами. */
 @Composable
-fun DoramaScreen(onBack: () -> Unit) {
-    val context = LocalContext.current
-
+fun DoramaScreen(
+    channels: List<TvChannel>,
+    onBack: () -> Unit,
+    onWatch: (TvChannel) -> Unit
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -814,7 +809,7 @@ fun DoramaScreen(onBack: () -> Unit) {
             }
             Spacer(modifier = Modifier.width(12.dp))
             Text(
-                text = "🇰🇷 Корейские дорамы",
+                text = "🇰🇷 IPTV: корейские дорамы",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
                 style = MaterialTheme.typography.titleLarge
@@ -823,56 +818,52 @@ fun DoramaScreen(onBack: () -> Unit) {
 
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Откройте официальный каталог и ищите «корейские дорамы». Наличие сериала, русской озвучки или субтитров зависит от сервиса и региона.",
+            text = "Потоки из публичного IPTV-списка для России. Адреса могут измениться; язык эфира зависит от вещателя.",
             color = Color(0xFFCBD5E1),
             style = MaterialTheme.typography.bodyMedium
         )
         Spacer(modifier = Modifier.height(12.dp))
 
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.weight(1f)
-        ) {
-            items(doramaCatalogs, key = { it.name }) { catalog ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp)
+        if (channels.isEmpty()) {
+            Text(
+                text = "В подборке пока нет каналов",
+                color = Color(0xFFCBD5E1),
+                style = MaterialTheme.typography.bodyMedium
+            )
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(channels, key = { it.id }) { channel ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
                     ) {
-                        Text(
-                            text = catalog.name,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = catalog.description,
-                            color = Color(0xFFCBD5E1),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedButton(
-                            onClick = {
-                                try {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse(catalog.url))
-                                    )
-                                } catch (_: ActivityNotFoundException) {
-                                    Toast.makeText(
-                                        context,
-                                        "Не найдено приложение для открытия сайта",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                            },
-                            modifier = Modifier.align(Alignment.End)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp)
                         ) {
-                            Text("Открыть каталог")
+                            Text(
+                                text = channel.name,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = channel.epg.firstOrNull()?.description ?: "IPTV-поток",
+                                color = Color(0xFFCBD5E1),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Button(
+                                onClick = { onWatch(channel) },
+                                modifier = Modifier.align(Alignment.End)
+                            ) {
+                                Text("Смотреть")
+                            }
                         }
                     }
                 }
