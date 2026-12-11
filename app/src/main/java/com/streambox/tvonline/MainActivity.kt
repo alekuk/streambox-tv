@@ -1,9 +1,13 @@
 package com.streambox.tvonline
 
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.widget.Toast
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -40,6 +44,45 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
+
+private data class DoramaCatalog(
+    val name: String,
+    val url: String,
+    val description: String
+)
+
+private val doramaCatalogs = listOf(
+    DoramaCatalog(
+        "Rakuten Viki",
+        "https://www.viki.com/",
+        "Каталог азиатских сериалов. Проверьте язык субтитров и доступность в вашем регионе."
+    ),
+    DoramaCatalog(
+        "Иви",
+        "https://www.ivi.ru/",
+        "Откройте поиск сервиса и проверьте корейские сериалы с русской озвучкой или субтитрами."
+    ),
+    DoramaCatalog(
+        "Кинопоиск",
+        "https://www.kinopoisk.ru/",
+        "Ищите корейские дорамы в каталоге и проверяйте доступные языковые дорожки."
+    ),
+    DoramaCatalog(
+        "Wink",
+        "https://wink.ru/",
+        "Проверьте каталог сериала и наличие русской озвучки или субтитров."
+    ),
+    DoramaCatalog(
+        "Okko",
+        "https://okko.tv/",
+        "Проверьте доступность корейских сериалов и русского перевода в каталоге."
+    ),
+    DoramaCatalog(
+        "KION",
+        "https://kion.ru/",
+        "Откройте каталог и проверьте языки озвучки и субтитров выбранной дорамы."
+    )
+)
 
 class MainActivity : ComponentActivity() {
     private var exoPlayer: ExoPlayer? = null
@@ -146,6 +189,7 @@ fun StreamBoxScreen(
     var searchQuery by remember { mutableStateOf("") }
     var favorites by remember { mutableStateOf(setOf<String>()) }
     var showCountries by remember { mutableStateOf(false) }
+    var showDramas by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
     var countryQuery by remember { mutableStateOf("") }
@@ -256,12 +300,16 @@ fun StreamBoxScreen(
         }
     }
 
-    // Кнопка «Назад»: из меню стран — назад к плееру, из полного экрана — свернуть
-    LaunchedEffect(isFullscreen, showCountries) {
+    // Кнопка «Назад»: из меню стран/дорам — назад к плееру, из полного экрана — свернуть
+    LaunchedEffect(isFullscreen, showCountries, showDramas) {
         onRegisterBackHandler {
             when {
                 showCountries -> {
                     showCountries = false
+                    true
+                }
+                showDramas -> {
+                    showDramas = false
                     true
                 }
                 isFullscreen -> {
@@ -273,11 +321,11 @@ fun StreamBoxScreen(
         }
     }
 
-    // В меню стран клавиши обрабатывают элементы списка.
+    // В меню стран и каталоге дорам клавиши обрабатывают элементы экрана.
     // В полноэкранном режиме D-pad управляет панелью, а CH+/CH− переключают каналы.
-    LaunchedEffect(showCountries, isFullscreen, showControls, filteredChannels, currentChannel) {
+    LaunchedEffect(showCountries, showDramas, isFullscreen, showControls, filteredChannels, currentChannel) {
         onRegisterRemoteKeyHandler { keyCode ->
-            if (showCountries) return@onRegisterRemoteKeyHandler false
+            if (showCountries || showDramas) return@onRegisterRemoteKeyHandler false
             when (keyCode) {
                 KeyEvent.KEYCODE_CHANNEL_UP -> {
                     if (isFullscreen) showControls = true
@@ -361,6 +409,11 @@ fun StreamBoxScreen(
     }
 
     when {
+        // Отдельный каталог легальных сервисов с корейскими дорамами
+        showDramas -> {
+            DoramaScreen(onBack = { showDramas = false })
+        }
+
         // Отдельное меню выбора стран (полноэкранный экран)
         showCountries -> {
             CountriesScreen(
@@ -524,11 +577,30 @@ fun StreamBoxScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedButton(
-                            onClick = { showCountries = true },
+                            onClick = {
+                                showDramas = false
+                                showCountries = true
+                            },
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("🌍 Страны")
                         }
+                        OutlinedButton(
+                            onClick = {
+                                showCountries = false
+                                showDramas = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("🇰🇷 Дорамы")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         OutlinedButton(
                             onClick = {
                                 isFullscreen = true
@@ -717,6 +789,90 @@ fun CountriesScreen(
                                 onClick = { onCountryClick(code, title) },
                                 label = { Text(code.uppercase()) }
                             )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Экран с переходами на официальные каталоги сериалов. */
+@Composable
+fun DoramaScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF090D16))
+            .padding(16.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = onBack) {
+                Text("← Назад")
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = "🇰🇷 Корейские дорамы",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleLarge
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "Откройте официальный каталог и ищите «корейские дорамы». Наличие сериала, русской озвучки или субтитров зависит от сервиса и региона.",
+            color = Color(0xFFCBD5E1),
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            items(doramaCatalogs, key = { it.name }) { catalog ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = catalog.name,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = catalog.description,
+                            color = Color(0xFFCBD5E1),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(catalog.url))
+                                    )
+                                } catch (_: ActivityNotFoundException) {
+                                    Toast.makeText(
+                                        context,
+                                        "Не найдено приложение для открытия сайта",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier.align(Alignment.End)
+                        ) {
+                            Text("Открыть каталог")
                         }
                     }
                 }
