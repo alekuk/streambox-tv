@@ -172,7 +172,7 @@ fun StreamBoxScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(filteredChannels, currentChannel) {
         onRegisterChannelStepper { delta ->
             if (filteredChannels.isNotEmpty()) {
                 val idx = filteredChannels.indexOfFirst { it.id == currentChannel.id }.coerceAtLeast(0)
