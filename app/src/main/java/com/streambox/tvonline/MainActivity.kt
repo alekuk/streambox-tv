@@ -5,7 +5,9 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,20 +15,27 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -34,37 +43,49 @@ import java.net.URL
 
 class MainActivity : ComponentActivity() {
     private var exoPlayer: ExoPlayer? = null
-    private var onStepChannelCallback: ((Int) -> Unit)? = null
+    private var onRemoteKeyCallback: ((Int) -> Boolean)? = null
+    private var onBackCallback: (() -> Boolean)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (onBackCallback?.invoke() != true) {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    isEnabled = true
+                }
+            }
+        })
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 StreamBoxScreen(
                     onPlayerReady = { exoPlayer = it },
-                    onRegisterChannelStepper = { onStepChannelCallback = it },
-                    onEnterPip = { enterPip() }
+                    onRegisterRemoteKeyHandler = { onRemoteKeyCallback = it },
+                    onRegisterBackHandler = { onBackCallback = it },
+                    onEnterPip = { enterPip() },
+                    onFullscreenChanged = { fullscreen -> setFullscreen(fullscreen) }
                 )
             }
         }
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        return when (keyCode) {
-            KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_DPAD_UP -> {
-                onStepChannelCallback?.invoke(-1)
-                true
-            }
-            KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_DPAD_DOWN -> {
-                onStepChannelCallback?.invoke(1)
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                exoPlayer?.let { if (it.isPlaying) it.pause() else it.play() }
-                true
-            }
-            else -> super.onKeyDown(keyCode, event)
+    private fun setFullscreen(fullscreen: Boolean) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        if (fullscreen) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (onRemoteKeyCallback?.invoke(keyCode) == true) return true
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun enterPip() {
@@ -85,8 +106,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun StreamBoxScreen(
     onPlayerReady: (ExoPlayer) -> Unit,
-    onRegisterChannelStepper: ((Int) -> Unit) -> Unit,
-    onEnterPip: () -> Unit
+    onRegisterRemoteKeyHandler: ((Int) -> Boolean) -> Unit,
+    onRegisterBackHandler: (() -> Boolean) -> Unit,
+    onEnterPip: () -> Unit,
+    onFullscreenChanged: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -122,8 +145,13 @@ fun StreamBoxScreen(
     var selectedCategory by remember { mutableStateOf("Все") }
     var searchQuery by remember { mutableStateOf("") }
     var favorites by remember { mutableStateOf(setOf<String>()) }
-    var showCountryDialog by remember { mutableStateOf(false) }
+    var showCountries by remember { mutableStateOf(false) }
+    var isFullscreen by remember { mutableStateOf(false) }
+    var showControls by remember { mutableStateOf(true) }
+    var countryQuery by remember { mutableStateOf("") }
+    var loadingCountry by remember { mutableStateOf<String?>(null) }
     var statusText by remember { mutableStateOf("Готов к просмотру") }
+    val fullscreenPlayFocusRequester = remember { FocusRequester() }
 
     val countryList = remember {
         listOf(
@@ -145,6 +173,14 @@ fun StreamBoxScreen(
             "jp" to "🇯🇵 Япония",
             "kr" to "🇰🇷 Южная Корея"
         )
+    }
+
+    val filteredCountries = remember(countryList, countryQuery) {
+        if (countryQuery.isBlank()) countryList
+        else countryList.filter {
+            it.second.contains(countryQuery, ignoreCase = true) ||
+                it.first.equals(countryQuery, ignoreCase = true)
+        }
     }
 
     val categories = remember(channels) {
@@ -172,17 +208,120 @@ fun StreamBoxScreen(
         }
     }
 
-    LaunchedEffect(filteredChannels, currentChannel) {
-        onRegisterChannelStepper { delta ->
-            if (filteredChannels.isNotEmpty()) {
-                val idx = filteredChannels.indexOfFirst { it.id == currentChannel.id }.coerceAtLeast(0)
-                val nextIdx = (idx + delta + filteredChannels.size) % filteredChannels.size
-                currentChannel = filteredChannels[nextIdx]
+    var isPlayingState by remember { mutableStateOf(true) }
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                isPlayingState = isPlaying
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose { exoPlayer.removeListener(listener) }
+    }
+
+    fun stepChannel(delta: Int) {
+        if (filteredChannels.isNotEmpty()) {
+            val idx = filteredChannels.indexOfFirst { it.id == currentChannel.id }.coerceAtLeast(0)
+            val nextIdx = (idx + delta + filteredChannels.size) % filteredChannels.size
+            currentChannel = filteredChannels[nextIdx]
+        }
+    }
+
+    fun togglePlayPause() {
+        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+    }
+
+    // Полный экран: скрыть/показать системные панели, держать экран включённым
+    DisposableEffect(isFullscreen) {
+        onFullscreenChanged(isFullscreen)
+        onDispose { onFullscreenChanged(false) }
+    }
+
+    // При входе в полный экран показать панель управления
+    LaunchedEffect(isFullscreen) {
+        if (isFullscreen) showControls = true
+    }
+
+    LaunchedEffect(isFullscreen, showControls) {
+        if (isFullscreen && showControls) {
+            fullscreenPlayFocusRequester.requestFocus()
+        }
+    }
+
+    // Автоматически прятать панель управления в полном экране
+    LaunchedEffect(isFullscreen, showControls, currentChannel, isPlayingState) {
+        if (isFullscreen && showControls) {
+            delay(3000)
+            showControls = false
+        }
+    }
+
+    // Кнопка «Назад»: из меню стран — назад к плееру, из полного экрана — свернуть
+    LaunchedEffect(isFullscreen, showCountries) {
+        onRegisterBackHandler {
+            when {
+                showCountries -> {
+                    showCountries = false
+                    true
+                }
+                isFullscreen -> {
+                    isFullscreen = false
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    // В меню стран клавиши обрабатывают элементы списка.
+    // В полноэкранном режиме D-pad управляет панелью, а CH+/CH− переключают каналы.
+    LaunchedEffect(showCountries, isFullscreen, showControls, filteredChannels, currentChannel) {
+        onRegisterRemoteKeyHandler { keyCode ->
+            if (showCountries) return@onRegisterRemoteKeyHandler false
+            when (keyCode) {
+                KeyEvent.KEYCODE_CHANNEL_UP -> {
+                    if (isFullscreen) showControls = true
+                    stepChannel(-1)
+                    true
+                }
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                    if (isFullscreen) showControls = true
+                    stepChannel(1)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (isFullscreen && showControls) {
+                        false
+                    } else {
+                        if (isFullscreen) showControls = true
+                        stepChannel(if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)
+                        true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER -> {
+                    if (isFullscreen && !showControls) {
+                        showControls = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    if (isFullscreen) {
+                        showControls = true
+                        togglePlayPause()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                else -> false
             }
         }
     }
 
     LaunchedEffect(currentChannel) {
+        if (isFullscreen) showControls = true
         val item = MediaItem.Builder()
             .setUri(currentChannel.streamUrl)
             .setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -193,7 +332,8 @@ fun StreamBoxScreen(
     }
 
     fun loadCountryChannels(isoCode: String, countryTitle: String) {
-        showCountryDialog = false
+        showCountries = false
+        loadingCountry = countryTitle
         statusText = "Загрузка каналов: $countryTitle..."
         scope.launch {
             val url = "https://iptv-org.github.io/iptv/countries/${isoCode.lowercase()}.m3u"
@@ -208,6 +348,7 @@ fun StreamBoxScreen(
                     emptyList()
                 }
             }
+            loadingCountry = null
             if (loaded.isNotEmpty()) {
                 channels = loaded + channels
                 selectedCategory = countryTitle
@@ -219,151 +360,367 @@ fun StreamBoxScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF090D16))
-            .padding(12.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .background(Color.Black)
-        ) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        player = exoPlayer
-                        useController = true
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
+    when {
+        // Отдельное меню выбора стран (полноэкранный экран)
+        showCountries -> {
+            CountriesScreen(
+                countries = filteredCountries,
+                query = countryQuery,
+                onQueryChange = { countryQuery = it },
+                loadingTitle = loadingCountry,
+                onBack = { showCountries = false },
+                onCountryClick = { code, title -> loadCountryChannels(code, title) }
             )
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        // Полноэкранный просмотр
+        isFullscreen -> {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            player = exoPlayer
+                            useController = false
+                            setOnClickListener { showControls = !showControls }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "CH ${currentChannel.number} • ${currentChannel.name}",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    text = statusText,
-                    color = Color(0xFF38BDF8),
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { showCountryDialog = true }) {
-                    Text("🌍 Страны")
-                }
-                Button(onClick = onEnterPip) {
-                    Text("PiP")
+                if (showControls) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                .padding(10.dp)
+                        ) {
+                            Column {
+                                Text(
+                                    text = "CH ${currentChannel.number} • ${currentChannel.name}",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = currentChannel.epg.firstOrNull()?.title ?: "Прямой эфир",
+                                    color = Color(0xFFCBD5E1),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = { stepChannel(-1) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("◀ Канал")
+                                }
+                                OutlinedButton(
+                                    onClick = { togglePlayPause() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .focusRequester(fullscreenPlayFocusRequester)
+                                ) {
+                                    Text(if (isPlayingState) "⏸ Пауза" else "▶ Играть")
+                                }
+                                OutlinedButton(
+                                    onClick = { stepChannel(1) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Канал ▶")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = onEnterPip,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("PiP")
+                                }
+                                Button(
+                                    onClick = { isFullscreen = false },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("⛶ Свернуть")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            placeholder = { Text("Поиск канала или передачи...") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(categories) { cat ->
-                FilterChip(
-                    selected = selectedCategory == cat,
-                    onClick = { selectedCategory = cat },
-                    label = { Text(cat) }
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.weight(1f)
-        ) {
-            items(filteredChannels, key = { it.id }) { ch ->
-                val isSelected = ch.id == currentChannel.id
-                val isFav = favorites.contains(ch.id)
-                Card(
+        // Обычный экран
+        else -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF090D16))
+                    .padding(12.dp)
+            ) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { currentChannel = ch },
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (isSelected) Color(0xFF0369A1) else Color(0xFF1E293B)
-                    )
+                        .aspectRatio(16f / 9f)
+                        .background(Color.Black)
                 ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                player = exoPlayer
+                                useController = true
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Column {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "CH ${currentChannel.number} • ${currentChannel.name}",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = statusText,
+                            color = Color(0xFF38BDF8),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "#${ch.number} ${ch.name}",
-                                color = Color.White,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "${ch.category} • ${ch.epg.firstOrNull()?.title ?: "Прямой эфир"}",
-                                color = Color(0xFFCBD5E1),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        TextButton(
-                            onClick = {
-                                favorites = if (isFav) favorites - ch.id else favorites + ch.id
-                            }
+                        OutlinedButton(
+                            onClick = { showCountries = true },
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (isFav) "★" else "☆", color = Color(0xFFFBBF24))
+                            Text("🌍 Страны")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                isFullscreen = true
+                                showControls = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("⛶ На весь экран")
+                        }
+                        Button(
+                            onClick = onEnterPip,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("PiP")
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Поиск канала или передачи...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(categories) { cat ->
+                        FilterChip(
+                            selected = selectedCategory == cat,
+                            onClick = { selectedCategory = cat },
+                            label = { Text(cat) }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    items(filteredChannels, key = { it.id }) { ch ->
+                        val isSelected = ch.id == currentChannel.id
+                        val isFav = favorites.contains(ch.id)
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { currentChannel = ch },
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isSelected) Color(0xFF0369A1) else Color(0xFF1E293B)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "#${ch.number} ${ch.name}",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${ch.category} • ${ch.epg.firstOrNull()?.title ?: "Прямой эфир"}",
+                                        color = Color(0xFFCBD5E1),
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        favorites = if (isFav) favorites - ch.id else favorites + ch.id
+                                    }
+                                ) {
+                                    Text(if (isFav) "★" else "☆", color = Color(0xFFFBBF24))
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
 
-    if (showCountryDialog) {
-        AlertDialog(
-            onDismissRequest = { showCountryDialog = false },
-            title = { Text("🌍 Выберите страну (IPTV-ORG)") },
-            text = {
-                LazyColumn(modifier = Modifier.height(300.dp)) {
-                    items(countryList) { (code, title) ->
-                        TextButton(
-                            onClick = { loadCountryChannels(code, title) },
-                            modifier = Modifier.fillMaxWidth()
+/**
+ * Отдельное меню выбора стран: полноэкранный экран со списком стран,
+ * поиском и кнопкой «Назад». Плеер продолжает играть в фоне.
+ */
+@Composable
+fun CountriesScreen(
+    countries: List<Pair<String, String>>,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    loadingTitle: String?,
+    onBack: () -> Unit,
+    onCountryClick: (String, String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF090D16))
+            .padding(12.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(onClick = onBack) {
+                Text("← Назад")
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = "🌍 Страны (IPTV-ORG)",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleLarge
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = { Text("Поиск страны...") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        if (loadingTitle != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Загрузка каналов: $loadingTitle...",
+                    color = Color(0xFF38BDF8),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        if (countries.isEmpty()) {
+            Text(
+                text = "Страны не найдены",
+                color = Color(0xFFCBD5E1),
+                style = MaterialTheme.typography.bodyMedium
+            )
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(countries, key = { it.first }) { (code, title) ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onCountryClick(code, title) },
+                        colors = CardDefaults.cardColors(
+                            containerColor = Color(0xFF1E293B)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("$title (${code.uppercase()})", color = Color.White)
+                            Text(
+                                text = title,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            AssistChip(
+                                onClick = { onCountryClick(code, title) },
+                                label = { Text(code.uppercase()) }
+                            )
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showCountryDialog = false }) {
-                    Text("Закрыть")
-                }
             }
-        )
+        }
     }
 }

@@ -38,10 +38,10 @@ jobs:
       - name: Publish APK as Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0-debug
-          name: StreamBox TV v1.0 (debug)
+          tag_name: v1.0-debug-${{ github.run_number }}
+          name: StreamBox TV v1.0 (debug build ${{ github.run_number }})
           body: |
-            Debug APK собран автоматически из ветки `${{ github.ref_name }}`.
+            Debug APK собран автоматически из коммита `${{ github.sha }}` (ветка `${{ github.ref_name }}`).
             Установите файл `app-debug.apk` на Android TV / приставку.
           files: app/build/outputs/apk/debug/app-debug.apk
           prerelease: true
