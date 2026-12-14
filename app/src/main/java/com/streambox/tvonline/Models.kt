@@ -26,7 +26,8 @@ data class TvChannel(
     val category: String,
     val streamUrl: String,
     val epg: List<EpgProgram> = emptyList(),
-    val epgId: String? = null
+    val epgId: String? = null,
+    val logoUrl: String? = null
 )
 
 data class XmlTvGuide(
@@ -176,6 +177,7 @@ object M3uPlaylistParser {
         var currentTitle = "ТВ Канал"
         var currentCategory = "Общие"
         var currentEpgId: String? = null
+        var currentLogoUrl: String? = null
         var index = 1
 
         for (line in lines) {
@@ -186,6 +188,9 @@ object M3uPlaylistParser {
                 }
                 currentEpgId = Regex("""tvg-id="([^"]+)"""").find(line)
                     ?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+                currentLogoUrl = Regex("""tvg-logo="([^"]+)"""").find(line)
+                    ?.groupValues?.get(1)
+                    ?.takeIf { it.startsWith("https://", ignoreCase = true) }
                 val commaIndex = line.lastIndexOf(',')
                 if (commaIndex != -1 && commaIndex + 1 < line.length) {
                     currentTitle = line.substring(commaIndex + 1).trim()
@@ -201,12 +206,14 @@ object M3uPlaylistParser {
                         epg = listOf(
                             EpgProgram("LIVE", "Прямой эфир • $currentTitle", "Потоковое вещание HLS/M3U8", 50)
                         ),
-                        epgId = currentEpgId
+                        epgId = currentEpgId,
+                        logoUrl = currentLogoUrl
                     )
                 )
                 index++
                 currentTitle = "ТВ Канал $index"
                 currentEpgId = null
+                currentLogoUrl = null
             }
         }
         return channels

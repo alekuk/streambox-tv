@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -32,12 +33,17 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.text.SimpleDateFormat
 import java.io.InputStream
+import java.util.Date
+import java.util.Locale
 import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -49,6 +55,17 @@ import java.net.URL
 private const val DORAMA_CATEGORY = "🇰🇷 Корейские дорамы"
 private const val ADULT_CATEGORY = "🔞 18+"
 private const val MAX_ADULT_PLAYLIST_BYTES = 5 * 1024 * 1024
+private const val EPG_REFRESH_INTERVAL_MS = 6L * 60 * 60 * 1000
+private const val FAVORITES_PREF_KEY = "favorite_channel_ids"
+private const val SORT_PREF_KEY = "channel_sort"
+private const val SECURE_EPG_URL_KEY = "epg_xmltv_url"
+private const val SECURE_ADULT_M3U_KEY = "adult_m3u_url"
+
+private enum class ChannelSort(val label: String) {
+    NUMBER("По номеру"),
+    NAME("По названию"),
+    CATEGORY("По категории")
+}
 
 private fun InputStream.readUtf8Limited(maxBytes: Int): String {
     val output = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
@@ -67,6 +84,21 @@ private fun InputStream.readUtf8Limited(maxBytes: Int): String {
 private fun isHttpsUrl(value: String): Boolean = runCatching {
     URL(value).let { it.protocol.equals("https", ignoreCase = true) && it.host.isNotBlank() }
 }.getOrDefault(false)
+
+private fun formatClockTime(timeMillis: Long): String =
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timeMillis))
+
+private fun friendlyPlaybackError(error: PlaybackException): String {
+    val code = error.errorCodeName
+    return when {
+        code.contains("IO_NETWORK", ignoreCase = true) -> "Проблема с интернетом или сервером канала."
+        code.contains("IO_BAD_HTTP_STATUS", ignoreCase = true) -> "Сервер отклонил запрос. Ссылка могла истечь."
+        code.contains("IO_FILE_NOT_FOUND", ignoreCase = true) -> "Поток не найден или ссылка больше не действует."
+        code.contains("DECODING_FORMAT_UNSUPPORTED", ignoreCase = true) -> "Формат потока не поддерживается плеером."
+        code.contains("PARSING_CONTAINER_MALFORMED", ignoreCase = true) -> "Поток повреждён или имеет неверный формат."
+        else -> "Не удалось воспроизвести канал ($code). Проверьте ссылку и повторите попытку."
+    }
+}
 
 // Публичные потоки из списка IPTV-ORG для России; адреса могут измениться.
 private val doramaIptvChannels = listOf(
@@ -169,6 +201,22 @@ fun StreamBoxScreen(
     val preferences = remember(context) {
         context.getSharedPreferences("streambox_settings", Context.MODE_PRIVATE)
     }
+    val initialEpgUrl = remember(context, preferences) {
+        val secureUrl = SecureLocalSettings.getString(context, SECURE_EPG_URL_KEY)
+        val legacyUrl = preferences.getString(SECURE_EPG_URL_KEY, "").orEmpty()
+        when {
+            !secureUrl.isNullOrBlank() -> {
+                if (legacyUrl.isNotBlank()) preferences.edit().remove(SECURE_EPG_URL_KEY).apply()
+                secureUrl
+            }
+            legacyUrl.isNotBlank() -> {
+                SecureLocalSettings.putString(context, SECURE_EPG_URL_KEY, legacyUrl)
+                preferences.edit().remove(SECURE_EPG_URL_KEY).apply()
+                legacyUrl
+            }
+            else -> ""
+        }
+    }
 
     var channels by remember {
         mutableStateOf(
@@ -200,12 +248,20 @@ fun StreamBoxScreen(
     var currentChannel by remember { mutableStateOf(channels.first()) }
     var selectedCategory by remember { mutableStateOf("Все") }
     var searchQuery by remember { mutableStateOf("") }
-    var favorites by remember { mutableStateOf(setOf<String>()) }
+    var favorites by remember(context) {
+        mutableStateOf(preferences.getStringSet(FAVORITES_PREF_KEY, mutableSetOf<String>()).orEmpty().toSet())
+    }
+    var channelSort by remember(context) {
+        val storedSort = preferences.getString(SORT_PREF_KEY, ChannelSort.NUMBER.name).orEmpty()
+        mutableStateOf(runCatching { ChannelSort.valueOf(storedSort) }.getOrDefault(ChannelSort.NUMBER))
+    }
     var showMainMenu by remember { mutableStateOf(false) }
     var showCountries by remember { mutableStateOf(false) }
     var showDramas by remember { mutableStateOf(false) }
     var showAdultMenu by remember { mutableStateOf(false) }
-    var adultM3uUrl by remember { mutableStateOf("") }
+    var adultM3uUrl by remember(context) {
+        mutableStateOf(SecureLocalSettings.getString(context, SECURE_ADULT_M3U_KEY).orEmpty())
+    }
     var adultChannels by remember { mutableStateOf(emptyList<TvChannel>()) }
     var adultPreviousChannel by remember { mutableStateOf<TvChannel?>(null) }
     var isAdultPlayback by remember { mutableStateOf(false) }
@@ -213,7 +269,9 @@ fun StreamBoxScreen(
     var adultPlaylistStatus by remember { mutableStateOf<String?>(null) }
     var adultPlaylistStatusIsError by remember { mutableStateOf(false) }
     var showGuide by remember { mutableStateOf(false) }
-    var epgUrl by remember { mutableStateOf(preferences.getString("epg_xmltv_url", "").orEmpty()) }
+    var epgUrl by remember(context) { mutableStateOf(initialEpgUrl) }
+    var activeEpgUrl by remember(context) { mutableStateOf(initialEpgUrl) }
+    var epgLastUpdatedAtMillis by remember { mutableStateOf<Long?>(null) }
     var epgProgramsByChannelId by remember { mutableStateOf<Map<String, List<EpgProgram>>>(emptyMap()) }
     var isLoadingEpg by remember { mutableStateOf(false) }
     var epgStatus by remember { mutableStateOf<String?>(null) }
@@ -223,6 +281,8 @@ fun StreamBoxScreen(
     var countryQuery by remember { mutableStateOf("") }
     var loadingCountry by remember { mutableStateOf<String?>(null) }
     var statusText by remember { mutableStateOf("Готов к просмотру") }
+    var playbackError by remember { mutableStateOf<String?>(null) }
+    var streamRetryRequest by remember { mutableStateOf(0) }
     val fullscreenPlayFocusRequester = remember { FocusRequester() }
 
     val countryList = remember {
@@ -259,8 +319,8 @@ fun StreamBoxScreen(
         listOf("Все", "Избранное") + channels.map { it.category }.distinct()
     }
 
-    val filteredChannels = remember(channels, selectedCategory, searchQuery, favorites) {
-        channels.filter { ch ->
+    val filteredChannels = remember(channels, selectedCategory, searchQuery, favorites, channelSort) {
+        val matchingChannels = channels.filter { ch ->
             val matchCat = when (selectedCategory) {
                 "Все" -> true
                 "Избранное" -> favorites.contains(ch.id)
@@ -271,6 +331,22 @@ fun StreamBoxScreen(
                 (ch.epg.firstOrNull()?.title?.contains(searchQuery, ignoreCase = true) == true)
             matchCat && matchQuery
         }
+        when (channelSort) {
+            ChannelSort.NUMBER -> matchingChannels.sortedBy { it.number }
+            ChannelSort.NAME -> matchingChannels.sortedBy { it.name.lowercase(Locale.ROOT) }
+            ChannelSort.CATEGORY -> matchingChannels.sortedWith(
+                compareBy<TvChannel> { it.category.lowercase(Locale.ROOT) }
+                    .thenBy { it.name.lowercase(Locale.ROOT) }
+            )
+        }
+    }
+
+    LaunchedEffect(favorites) {
+        preferences.edit().putStringSet(FAVORITES_PREF_KEY, favorites.toMutableSet()).apply()
+    }
+
+    LaunchedEffect(channelSort) {
+        preferences.edit().putString(SORT_PREF_KEY, channelSort.name).apply()
     }
 
     val exoPlayer = remember {
@@ -285,6 +361,20 @@ fun StreamBoxScreen(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 isPlayingState = isPlaying
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    playbackError = null
+                    statusText = "В эфире: ${currentChannel.name}"
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val message = friendlyPlaybackError(error)
+                playbackError = message
+                statusText = message
+                if (isFullscreen) showControls = true
             }
         }
         exoPlayer.addListener(listener)
@@ -331,8 +421,8 @@ fun StreamBoxScreen(
     }
 
     // Автоматически прятать панель управления в полном экране
-    LaunchedEffect(isFullscreen, showControls, currentChannel, isPlayingState) {
-        if (isFullscreen && showControls) {
+    LaunchedEffect(isFullscreen, showControls, currentChannel, isPlayingState, playbackError) {
+        if (isFullscreen && showControls && playbackError == null) {
             delay(3000)
             showControls = false
         }
@@ -418,7 +508,9 @@ fun StreamBoxScreen(
         }
     }
 
-    LaunchedEffect(currentChannel.id, currentChannel.streamUrl) {
+    LaunchedEffect(currentChannel.id, currentChannel.streamUrl, streamRetryRequest) {
+        playbackError = null
+        statusText = "Подключение к каналу: ${currentChannel.name}"
         if (isFullscreen) showControls = true
         val itemBuilder = MediaItem.Builder().setUri(currentChannel.streamUrl)
         val streamPath = runCatching { URL(currentChannel.streamUrl).path }.getOrNull()
@@ -462,14 +554,16 @@ fun StreamBoxScreen(
 
     fun loadEpg(sourceUrl: String) {
         val url = sourceUrl.trim()
-        if (!url.startsWith("https://", ignoreCase = true)) {
+        if (!isHttpsUrl(url)) {
             epgStatus = "Укажите HTTPS-ссылку на XMLTV-файл от IPTV-провайдера."
             epgStatusIsError = true
             return
         }
 
         epgUrl = url
-        preferences.edit().putString("epg_xmltv_url", url).apply()
+        activeEpgUrl = url
+        val urlStoredSecurely = SecureLocalSettings.putString(context, SECURE_EPG_URL_KEY, url)
+        preferences.edit().remove(SECURE_EPG_URL_KEY).apply()
         epgStatus = "Загружаю программу передач..."
         epgStatusIsError = false
         isLoadingEpg = true
@@ -516,12 +610,15 @@ fun StreamBoxScreen(
                 channels = updatedChannels
                 currentChannel = updatedChannels.firstOrNull { it.id == currentChannel.id } ?: currentChannel
 
-                epgStatus = if (matchedPrograms.isEmpty()) {
+                epgLastUpdatedAtMillis = System.currentTimeMillis()
+                val mappingStatus = if (matchedPrograms.isEmpty()) {
                     "XMLTV загружен, но каналы не сопоставлены. Проверьте tvg-id в плейлисте."
                 } else {
                     "EPG загружен: найдено каналов ${matchedPrograms.size} из ${channels.size}."
                 }
-                epgStatusIsError = matchedPrograms.isEmpty()
+                val saveStatus = if (urlStoredSecurely) "" else " Ссылку не удалось сохранить зашифрованно."
+                epgStatus = "$mappingStatus$saveStatus Автообновление — каждые 6 часов."
+                epgStatusIsError = matchedPrograms.isEmpty() || !urlStoredSecurely
             } catch (_: Exception) {
                 epgStatus = "Не удалось загрузить или разобрать XMLTV. Проверьте HTTPS-ссылку и формат файла."
                 epgStatusIsError = true
@@ -582,11 +679,18 @@ fun StreamBoxScreen(
                         category = ADULT_CATEGORY
                     )
                 }
-                adultPlaylistStatus = if (secureChannels.size < parsedChannels.size) {
+                val urlStoredSecurely = SecureLocalSettings.putString(context, SECURE_ADULT_M3U_KEY, url)
+                val importedStatus = if (secureChannels.size < parsedChannels.size) {
                     "Каналов загружено: ${adultChannels.size}; неподдерживаемые ссылки пропущены."
                 } else {
-                    "Каналов загружено: ${adultChannels.size}"
+                    "Каналов загружено: ${adultChannels.size}."
                 }
+                adultPlaylistStatus = if (urlStoredSecurely) {
+                    "$importedStatus Ссылка сохранена зашифрованно на устройстве."
+                } else {
+                    "$importedStatus Не удалось сохранить ссылку зашифрованно."
+                }
+                adultPlaylistStatusIsError = !urlStoredSecurely
             } catch (_: Exception) {
                 adultPlaylistStatus = "Не удалось загрузить M3U. Проверьте HTTPS-адрес и формат плейлиста."
                 adultPlaylistStatusIsError = true
@@ -597,7 +701,18 @@ fun StreamBoxScreen(
     }
 
     LaunchedEffect(Unit) {
-        if (epgUrl.isNotBlank()) loadEpg(epgUrl)
+        if (activeEpgUrl.isNotBlank()) loadEpg(activeEpgUrl)
+        while (true) {
+            delay(EPG_REFRESH_INTERVAL_MS)
+            val urlToRefresh = activeEpgUrl
+            if (urlToRefresh.isNotBlank() && !isLoadingEpg) loadEpg(urlToRefresh)
+        }
+    }
+
+    LaunchedEffect(showAdultMenu) {
+        if (showAdultMenu && adultChannels.isEmpty() && adultM3uUrl.isNotBlank() && !isLoadingAdultPlaylist) {
+            loadAdultPlaylist(adultM3uUrl)
+        }
     }
 
     when {
@@ -632,6 +747,14 @@ fun StreamBoxScreen(
                 status = adultPlaylistStatus,
                 statusIsError = adultPlaylistStatusIsError,
                 onLoadPlaylist = { url -> loadAdultPlaylist(url) },
+                onClearPlaylist = {
+                    SecureLocalSettings.remove(context, SECURE_ADULT_M3U_KEY)
+                    adultM3uUrl = ""
+                    adultChannels = emptyList()
+                    favorites = favorites.filterNot { it.startsWith("adult_") }.toSet()
+                    adultPlaylistStatus = "Сохранённая ссылка удалена с устройства."
+                    adultPlaylistStatusIsError = false
+                },
                 onBack = { showAdultMenu = false },
                 onWatch = { channel ->
                     adultPreviousChannel = currentChannel
@@ -681,7 +804,27 @@ fun StreamBoxScreen(
                 isLoading = isLoadingEpg,
                 status = epgStatus,
                 statusIsError = epgStatusIsError,
+                lastUpdatedAtMillis = epgLastUpdatedAtMillis,
                 onLoad = { url -> loadEpg(url) },
+                onClearUrl = {
+                    SecureLocalSettings.remove(context, SECURE_EPG_URL_KEY)
+                    preferences.edit().remove(SECURE_EPG_URL_KEY).apply()
+                    epgUrl = ""
+                    activeEpgUrl = ""
+                    epgProgramsByChannelId = emptyMap()
+                    epgLastUpdatedAtMillis = null
+                    val clearedChannels = channels.map { channel ->
+                        if (channel.epg.any { it.startTimeMillis != null }) {
+                            channel.copy(epg = channel.epg.filter { it.startTimeMillis == null })
+                        } else {
+                            channel
+                        }
+                    }
+                    channels = clearedChannels
+                    currentChannel = clearedChannels.firstOrNull { it.id == currentChannel.id } ?: currentChannel
+                    epgStatus = "Сохранённая XMLTV-ссылка удалена."
+                    epgStatusIsError = false
+                },
                 onBack = { showGuide = false },
                 onWatch = { channel ->
                     currentChannel = channel
@@ -736,6 +879,13 @@ fun StreamBoxScreen(
                                     color = Color(0xFFCBD5E1),
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                                if (playbackError != null) {
+                                    Text(
+                                        text = playbackError.orEmpty(),
+                                        color = Color(0xFFFCA5A5),
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
                             }
                         }
 
@@ -770,6 +920,14 @@ fun StreamBoxScreen(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text("Канал ▶")
+                                }
+                            }
+                            if (playbackError != null) {
+                                OutlinedButton(
+                                    onClick = { streamRetryRequest += 1 },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("↻ Повторить подключение")
                                 }
                             }
                             Row(
@@ -833,9 +991,17 @@ fun StreamBoxScreen(
                         )
                         Text(
                             text = statusText,
-                            color = Color(0xFF38BDF8),
+                            color = if (playbackError != null) Color(0xFFFCA5A5) else Color(0xFF38BDF8),
                             style = MaterialTheme.typography.bodySmall
                         )
+                    }
+                    if (playbackError != null) {
+                        OutlinedButton(
+                            onClick = { streamRetryRequest += 1 },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("↻ Повторить подключение")
+                        }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Row(
@@ -889,6 +1055,17 @@ fun StreamBoxScreen(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(4.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(ChannelSort.values().toList()) { sort ->
+                        FilterChip(
+                            selected = channelSort == sort,
+                            onClick = { channelSort = sort },
+                            label = { Text(sort.label) }
+                        )
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(8.dp))
 
                 LazyColumn(
@@ -913,6 +1090,8 @@ fun StreamBoxScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                ChannelLogo(ch, modifier = Modifier.size(44.dp))
+                                Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = "#${ch.number} ${ch.name}",
@@ -1095,29 +1274,34 @@ fun DoramaScreen(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp)
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = channel.name,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = channel.epg.firstOrNull()?.description ?: "IPTV-поток",
-                                color = Color(0xFFCBD5E1),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Button(
-                                onClick = { onWatch(channel) },
-                                modifier = Modifier.align(Alignment.End)
-                            ) {
-                                Text("Смотреть")
+                            ChannelLogo(channel, modifier = Modifier.size(56.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = channel.name,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = channel.epg.firstOrNull()?.description ?: "IPTV-поток",
+                                    color = Color(0xFFCBD5E1),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Button(
+                                    onClick = { onWatch(channel) },
+                                    modifier = Modifier.align(Alignment.End)
+                                ) {
+                                    Text("Смотреть")
+                                }
                             }
                         }
                     }
@@ -1137,7 +1321,9 @@ fun EpgGuideScreen(
     isLoading: Boolean,
     status: String?,
     statusIsError: Boolean,
+    lastUpdatedAtMillis: Long?,
     onLoad: (String) -> Unit,
+    onClearUrl: () -> Unit,
     onBack: () -> Unit,
     onWatch: (TvChannel) -> Unit
 ) {
@@ -1175,7 +1361,7 @@ fun EpgGuideScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Укажите HTTPS-ссылку XMLTV от IPTV-провайдера (.xml или .xml.gz). Каналы сопоставляются по tvg-id, затем по имени.",
+            text = "Укажите HTTPS XMLTV-ссылку провайдера. Каналы сопоставляются по tvg-id или имени; ссылка хранится зашифрованно, обновление — каждые 6 часов при открытом приложении.",
             color = Color(0xFFCBD5E1),
             style = MaterialTheme.typography.bodyMedium
         )
@@ -1204,12 +1390,24 @@ fun EpgGuideScreen(
                 }
             }
         }
+        if (url.isNotBlank()) {
+            TextButton(onClick = onClearUrl) {
+                Text("Удалить сохранённую XMLTV-ссылку")
+            }
+        }
 
         if (status != null) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = status,
                 color = if (statusIsError) Color(0xFFFCA5A5) else Color(0xFF38BDF8),
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        if (lastUpdatedAtMillis != null) {
+            Text(
+                text = "Последнее успешное обновление: ${formatClockTime(lastUpdatedAtMillis)}",
+                color = Color(0xFF94A3B8),
                 style = MaterialTheme.typography.bodySmall
             )
         }
@@ -1266,12 +1464,17 @@ fun EpgGuideScreen(
                                 .fillMaxWidth()
                                 .padding(14.dp)
                         ) {
-                            Text(
-                                text = "CH ${channel.number} • ${channel.name}",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                style = MaterialTheme.typography.titleMedium
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ChannelLogo(channel, modifier = Modifier.size(44.dp))
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "CH ${channel.number} • ${channel.name}",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
 
                             if (currentProgram != null) {
                                 Spacer(modifier = Modifier.height(6.dp))
@@ -1338,6 +1541,41 @@ fun EpgGuideScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ChannelLogo(channel: TvChannel, modifier: Modifier = Modifier) {
+    val logoUrl = channel.logoUrl?.takeIf { it.startsWith("https://", ignoreCase = true) }
+    val badge = channel.name.trim()
+        .split(Regex("\\s+"))
+        .firstOrNull()
+        .orEmpty()
+        .take(2)
+        .uppercase(Locale.ROOT)
+        .ifBlank { "TV" }
+
+    Box(
+        modifier = modifier.background(Color(0xFF334155), RoundedCornerShape(8.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (logoUrl != null) {
+            AsyncImage(
+                model = logoUrl,
+                contentDescription = "Логотип ${channel.name}",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(3.dp)
+            )
+        } else {
+            Text(
+                text = badge,
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.labelLarge
+            )
         }
     }
 }
@@ -1446,6 +1684,7 @@ fun AdultIptvScreen(
     status: String?,
     statusIsError: Boolean,
     onLoadPlaylist: (String) -> Unit,
+    onClearPlaylist: () -> Unit,
     onBack: () -> Unit,
     onWatch: (TvChannel) -> Unit
 ) {
@@ -1499,10 +1738,15 @@ fun AdultIptvScreen(
             }
         }
         Text(
-            text = "Принимаются только HTTPS-плейлисты и HTTPS-потоки. Адрес не сохраняется после перезапуска приложения.",
+            text = "Принимаются только HTTPS-плейлисты и HTTPS-потоки. Ссылка хранится зашифрованно на устройстве.",
             color = Color(0xFF94A3B8),
             style = MaterialTheme.typography.bodySmall
         )
+        if (playlistUrl.isNotBlank()) {
+            TextButton(onClick = onClearPlaylist) {
+                Text("Удалить сохранённую ссылку и каналы")
+            }
+        }
 
         if (status != null) {
             Spacer(modifier = Modifier.height(6.dp))
@@ -1544,6 +1788,8 @@ fun AdultIptvScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            ChannelLogo(channel, modifier = Modifier.size(44.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             Text(
                                 text = "${channel.number}. ${channel.name}",
                                 color = Color.White,
