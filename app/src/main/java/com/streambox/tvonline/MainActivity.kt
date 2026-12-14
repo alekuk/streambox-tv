@@ -201,6 +201,7 @@ fun StreamBoxScreen(
     var selectedCategory by remember { mutableStateOf("Все") }
     var searchQuery by remember { mutableStateOf("") }
     var favorites by remember { mutableStateOf(setOf<String>()) }
+    var showMainMenu by remember { mutableStateOf(false) }
     var showCountries by remember { mutableStateOf(false) }
     var showDramas by remember { mutableStateOf(false) }
     var showAdultMenu by remember { mutableStateOf(false) }
@@ -338,9 +339,13 @@ fun StreamBoxScreen(
     }
 
     // Кнопка «Назад»: закрывает отдельные меню, а из полного экрана возвращает к плееру
-    LaunchedEffect(isFullscreen, showCountries, showDramas, showAdultMenu, showGuide) {
+    LaunchedEffect(isFullscreen, showMainMenu, showCountries, showDramas, showAdultMenu, showGuide) {
         onRegisterBackHandler {
             when {
+                showMainMenu -> {
+                    showMainMenu = false
+                    true
+                }
                 showCountries -> {
                     showCountries = false
                     true
@@ -366,11 +371,11 @@ fun StreamBoxScreen(
         }
     }
 
-    // В меню стран, IPTV, 18+ и EPG клавиши обрабатывают элементы экрана.
+    // В главном меню, странах, IPTV, 18+ и EPG клавиши обрабатывают элементы экрана.
     // В полноэкранном режиме D-pad управляет панелью, а CH+/CH− переключают каналы.
-    LaunchedEffect(showCountries, showDramas, showAdultMenu, showGuide, isFullscreen, showControls, filteredChannels, currentChannel) {
+    LaunchedEffect(showMainMenu, showCountries, showDramas, showAdultMenu, showGuide, isFullscreen, showControls, filteredChannels, currentChannel) {
         onRegisterRemoteKeyHandler { keyCode ->
-            if (showCountries || showDramas || showAdultMenu || showGuide) return@onRegisterRemoteKeyHandler false
+            if (showMainMenu || showCountries || showDramas || showAdultMenu || showGuide) return@onRegisterRemoteKeyHandler false
             when (keyCode) {
                 KeyEvent.KEYCODE_CHANNEL_UP -> {
                     if (isFullscreen) showControls = true
@@ -596,6 +601,28 @@ fun StreamBoxScreen(
     }
 
     when {
+        showMainMenu -> {
+            MainMenuScreen(
+                onBack = { showMainMenu = false },
+                onOpenCountries = {
+                    showMainMenu = false
+                    showCountries = true
+                },
+                onOpenDramas = {
+                    showMainMenu = false
+                    showDramas = true
+                },
+                onOpenAdult = {
+                    showMainMenu = false
+                    showAdultMenu = true
+                },
+                onOpenEpg = {
+                    showMainMenu = false
+                    showGuide = true
+                }
+            )
+        }
+
         showAdultMenu -> {
             AdultIptvScreen(
                 playlistUrl = adultM3uUrl,
@@ -816,48 +843,11 @@ fun StreamBoxScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                showDramas = false
-                                showAdultMenu = false
-                                showCountries = true
-                            },
+                        Button(
+                            onClick = { showMainMenu = true },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("🌍 Страны")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                showCountries = false
-                                showAdultMenu = false
-                                showDramas = true
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("🇰🇷 IPTV")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                showCountries = false
-                                showDramas = false
-                                showAdultMenu = true
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("🔞 18+")
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(
-                            onClick = { showGuide = true },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("📅 EPG")
+                            Text("☰ Меню")
                         }
                         OutlinedButton(
                             onClick = {
@@ -868,7 +858,7 @@ fun StreamBoxScreen(
                         ) {
                             Text("⛶ На весь экран")
                         }
-                        Button(
+                        OutlinedButton(
                             onClick = onEnterPip,
                             modifier = Modifier.weight(1f)
                         ) {
@@ -1348,6 +1338,100 @@ fun EpgGuideScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Главное меню навигации для Android TV и пульта управления. */
+@Composable
+fun MainMenuScreen(
+    onBack: () -> Unit,
+    onOpenCountries: () -> Unit,
+    onOpenDramas: () -> Unit,
+    onOpenAdult: () -> Unit,
+    onOpenEpg: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF090D16))
+            .padding(16.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = onBack) {
+                Text("← Назад")
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = "Меню StreamBox TV",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleLarge
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Выберите раздел",
+            color = Color(0xFFCBD5E1),
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            MainMenuItem(
+                title = "🌍 Страны",
+                description = "Открытые IPTV-каналы по странам",
+                onClick = onOpenCountries,
+                modifier = Modifier.weight(1f)
+            )
+            MainMenuItem(
+                title = "🇰🇷 Корейские дорамы",
+                description = "Доступные корейские IPTV-каналы",
+                onClick = onOpenDramas,
+                modifier = Modifier.weight(1f)
+            )
+            MainMenuItem(
+                title = "🔞 18+",
+                description = "Подключите свой HTTPS M3U-плейлист",
+                onClick = onOpenAdult,
+                modifier = Modifier.weight(1f)
+            )
+            MainMenuItem(
+                title = "📅 EPG — программа передач",
+                description = "Расписание из XMLTV-файла провайдера",
+                onClick = onOpenEpg,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun MainMenuItem(
+    title: String,
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Button(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = title,
+                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall
+            )
         }
     }
 }
