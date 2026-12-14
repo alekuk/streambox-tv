@@ -10,6 +10,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -36,6 +37,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -103,6 +105,8 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
     var liveTranscript by remember { mutableStateOf("") }
     var detectedLanguageCode by remember { mutableStateOf<String?>(null) }
     var voiceStatus by remember { mutableStateOf("Нажмите «Начать», чтобы говорить.") }
+    var isAutoSpeaking by remember { mutableStateOf(true) }
+    var isSpeakingTranslation by remember { mutableStateOf(false) }
     var ttsReady by remember { mutableStateOf(false) }
     var ttsStatus by remember { mutableStateOf("Проверяю русскую озвучку…") }
     var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
@@ -138,33 +142,6 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         }
     }
 
-    DisposableEffect(context) {
-        val engineReference = arrayOfNulls<TextToSpeech>(1)
-        val engine = TextToSpeech(context) { initializationStatus ->
-            val initializedEngine = engineReference[0]
-            if (initializationStatus == TextToSpeech.SUCCESS && initializedEngine != null) {
-                val languageStatus = initializedEngine.setLanguage(Locale("ru", "RU"))
-                ttsReady = languageStatus >= TextToSpeech.LANG_AVAILABLE
-                ttsStatus = if (ttsReady) {
-                    "Русская озвучка готова."
-                } else {
-                    "Русский голос не установлен на устройстве."
-                }
-            } else {
-                ttsReady = false
-                ttsStatus = "Синтез речи недоступен на устройстве."
-            }
-        }
-        engineReference[0] = engine
-        ttsEngine = engine
-        onDispose {
-            ttsEngine = null
-            ttsReady = false
-            engine.stop()
-            engine.shutdown()
-        }
-    }
-
     fun startRecognitionSession() {
         val recognizer = speechRecognizer
         if (recognizer == null) {
@@ -173,6 +150,7 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
             return
         }
         try {
+            isSpeakingTranslation = false
             detectedLanguageCode = null
             liveTranscript = ""
             recognizer.startListening(
@@ -207,6 +185,7 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
 
     fun stopVoiceTranslation() {
         isListening = false
+        isSpeakingTranslation = false
         liveTranscript = ""
         speechRecognizer?.cancel()
         ttsEngine?.stop()
@@ -253,9 +232,12 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
 
         if (sourceCode == null) {
             voiceStatus = "Распознайте фразу ещё раз или выберите язык вручную."
+            scheduleRecognitionRestart()
             return
         }
 
+        val speakAutomatically = isAutoSpeaking && ttsReady
+        if (!speakAutomatically) scheduleRecognitionRestart()
         pendingTranslations += 1
         voiceStatus = "Перевожу распознанную фразу на русский…"
         scope.launch {
@@ -266,10 +248,24 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                 updateTranslationLine(lineId) {
                     it.copy(translatedText = translation, isLoading = false, errorMessage = null)
                 }
-                voiceStatus = if (isListening) {
-                    "Слушаю. Перевод появляется после каждой фразы."
+                if (speakAutomatically && isListening) {
+                    isSpeakingTranslation = true
+                    voiceStatus = "Озвучиваю перевод на русском…"
+                    val speakResult = ttsEngine?.speak(
+                        translation,
+                        TextToSpeech.QUEUE_FLUSH,
+                        null,
+                        "streambox-translation-$lineId"
+                    )
+                    if (speakResult == null || speakResult == TextToSpeech.ERROR) {
+                        isSpeakingTranslation = false
+                        ttsStatus = "Не удалось озвучить перевод."
+                        scheduleRecognitionRestart()
+                    }
+                } else if (isListening) {
+                    voiceStatus = "Слушаю. Перевод появляется после каждой фразы."
                 } else {
-                    "Перевод готов."
+                    voiceStatus = "Перевод готов."
                 }
             } catch (_: Exception) {
                 updateTranslationLine(lineId) {
@@ -279,6 +275,7 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                     )
                 }
                 voiceStatus = "Ошибка онлайн-перевода. Продолжаю слушать."
+                if (speakAutomatically) scheduleRecognitionRestart()
             } finally {
                 pendingTranslations = (pendingTranslations - 1).coerceAtLeast(0)
             }
@@ -315,6 +312,48 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         }
     }
 
+    fun finishSpeechPlayback() {
+        scope.launch {
+            isSpeakingTranslation = false
+            if (isListening) {
+                voiceStatus = "Возобновляю прослушивание…"
+                scheduleRecognitionRestart()
+            }
+        }
+    }
+
+    DisposableEffect(context) {
+        val engineReference = arrayOfNulls<TextToSpeech>(1)
+        val engine = TextToSpeech(context) { initializationStatus ->
+            val initializedEngine = engineReference[0]
+            if (initializationStatus == TextToSpeech.SUCCESS && initializedEngine != null) {
+                val languageStatus = initializedEngine.setLanguage(Locale("ru", "RU"))
+                ttsReady = languageStatus >= TextToSpeech.LANG_AVAILABLE
+                ttsStatus = if (ttsReady) {
+                    initializedEngine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) = Unit
+                        override fun onDone(utteranceId: String?) = finishSpeechPlayback()
+                        override fun onError(utteranceId: String?) = finishSpeechPlayback()
+                    })
+                    "Русская озвучка готова."
+                } else {
+                    "Русский голос не установлен на устройстве."
+                }
+            } else {
+                ttsReady = false
+                ttsStatus = "Синтез речи недоступен на устройстве."
+            }
+        }
+        engineReference[0] = engine
+        ttsEngine = engine
+        onDispose {
+            ttsEngine = null
+            ttsReady = false
+            engine.stop()
+            engine.shutdown()
+        }
+    }
+
     LaunchedEffect(hasMicrophonePermission, startAfterPermission) {
         if (hasMicrophonePermission && startAfterPermission) {
             startAfterPermission = false
@@ -343,7 +382,7 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                 }
 
                 override fun onError(error: Int) {
-                    if (!isListening) return
+                    if (!isListening || isSpeakingTranslation) return
                     liveTranscript = ""
                     when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH,
@@ -382,8 +421,9 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                             ?.takeIf { it.isNotBlank() }
                             ?: detectedLanguageCode
                         translateRecognizedPhrase(phrase, detectedTag)
+                    } else {
+                        scheduleRecognitionRestart()
                     }
-                    scheduleRecognitionRestart()
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -527,11 +567,29 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
             }
         }
 
-        Text(
-            text = ttsStatus,
-            color = Color(0xFF94A3B8),
-            style = MaterialTheme.typography.bodySmall
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Озвучивать перевод автоматически",
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = ttsStatus,
+                    color = Color(0xFF94A3B8),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Switch(
+                checked = isAutoSpeaking,
+                onCheckedChange = { isAutoSpeaking = it },
+                enabled = ttsReady
+            )
+        }
 
         if (pendingTranslations > 0) {
             Row(verticalAlignment = Alignment.CenterVertically) {
