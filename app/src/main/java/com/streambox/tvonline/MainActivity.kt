@@ -271,6 +271,7 @@ fun StreamBoxScreen(
     var adultPlaylistStatus by remember { mutableStateOf<String?>(null) }
     var adultPlaylistStatusIsError by remember { mutableStateOf(false) }
     var showGuide by remember { mutableStateOf(false) }
+    var showTranslator by remember { mutableStateOf(false) }
     var epgUrl by remember(context) { mutableStateOf(initialEpgUrl) }
     var activeEpgUrl by remember(context) { mutableStateOf(initialEpgUrl) }
     var epgLastUpdatedAtMillis by remember { mutableStateOf<Long?>(null) }
@@ -431,7 +432,7 @@ fun StreamBoxScreen(
     }
 
     // Кнопка «Назад»: закрывает отдельные меню, а из полного экрана возвращает к плееру
-    LaunchedEffect(isFullscreen, showMainMenu, showCountries, showDramas, showAdultMenu, showGuide) {
+    LaunchedEffect(isFullscreen, showMainMenu, showCountries, showDramas, showAdultMenu, showGuide, showTranslator) {
         onRegisterBackHandler {
             when {
                 showMainMenu -> {
@@ -454,6 +455,10 @@ fun StreamBoxScreen(
                     showGuide = false
                     true
                 }
+                showTranslator -> {
+                    showTranslator = false
+                    true
+                }
                 isFullscreen -> {
                     isFullscreen = false
                     true
@@ -463,11 +468,11 @@ fun StreamBoxScreen(
         }
     }
 
-    // В главном меню, странах, IPTV, 18+ и EPG клавиши обрабатывают элементы экрана.
+    // В меню, странах, IPTV, EPG и переводчике клавиши обрабатывают элементы экрана.
     // В полноэкранном режиме D-pad управляет панелью, а CH+/CH− переключают каналы.
-    LaunchedEffect(showMainMenu, showCountries, showDramas, showAdultMenu, showGuide, isFullscreen, showControls, filteredChannels, currentChannel) {
+    LaunchedEffect(showMainMenu, showCountries, showDramas, showAdultMenu, showGuide, showTranslator, isFullscreen, showControls, filteredChannels, currentChannel) {
         onRegisterRemoteKeyHandler { keyCode ->
-            if (showMainMenu || showCountries || showDramas || showAdultMenu || showGuide) return@onRegisterRemoteKeyHandler false
+            if (showMainMenu || showCountries || showDramas || showAdultMenu || showGuide || showTranslator) return@onRegisterRemoteKeyHandler false
             when (keyCode) {
                 KeyEvent.KEYCODE_CHANNEL_UP -> {
                     if (isFullscreen) showControls = true
@@ -736,6 +741,10 @@ fun StreamBoxScreen(
                 onOpenEpg = {
                     showMainMenu = false
                     showGuide = true
+                },
+                onOpenTranslator = {
+                    showMainMenu = false
+                    showTranslator = true
                 }
             )
         }
@@ -836,6 +845,10 @@ fun StreamBoxScreen(
                     showGuide = false
                 }
             )
+        }
+
+        showTranslator -> {
+            OnlineTranslatorScreen(onBack = { showTranslator = false })
         }
 
         // Полноэкранный просмотр
@@ -1589,7 +1602,8 @@ fun MainMenuScreen(
     onOpenCountries: () -> Unit,
     onOpenDramas: () -> Unit,
     onOpenAdult: () -> Unit,
-    onOpenEpg: () -> Unit
+    onOpenEpg: () -> Unit,
+    onOpenTranslator: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -1652,6 +1666,12 @@ fun MainMenuScreen(
                 title = "📅 EPG — программа передач",
                 description = "Расписание из XMLTV-файла провайдера",
                 onClick = onOpenEpg,
+                modifier = Modifier.weight(1f)
+            )
+            MainMenuItem(
+                title = "🌐 Онлайн-переводчик",
+                description = "Перевод текста через интернет",
+                onClick = onOpenTranslator,
                 modifier = Modifier.weight(1f)
             )
         }
