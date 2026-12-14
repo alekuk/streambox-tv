@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,6 +69,7 @@ import java.util.Locale
 
 private const val DETECTED_LANGUAGE_KEY = "detected_language"
 private const val MAX_VISIBLE_TRANSLATIONS = 12
+private const val PLAYER_AUDIO_SESSION_WINDOW_MS = 15_000L
 
 private data class VoiceTranslationLine(
     val id: Long,
@@ -78,11 +81,26 @@ private data class VoiceTranslationLine(
 )
 
 @Composable
-fun OnlineTranslatorScreen(onBack: () -> Unit) {
+fun OnlineTranslatorScreen(
+    onBack: () -> Unit,
+    playerAudioTap: PlayerAudioTap? = null,
+    inPlayer: Boolean = false,
+    modifier: Modifier = Modifier
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val clipboardManager = LocalClipboardManager.current
     val autoDetectionAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+    val playerAudioMode = inPlayer &&
+        playerAudioTap != null &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val playerAudioUnavailableMessage = when {
+        !inPlayer -> null
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ->
+            "Для прямого перевода звука плеера нужна Android 13 или новее."
+        playerAudioTap == null -> "Захват аудио плеера недоступен."
+        else -> null
+    }
     val defaultSourceLanguage = remember(autoDetectionAvailable) {
         if (autoDetectionAvailable) {
             TranslationLanguage.AUTO
@@ -100,11 +118,21 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var playerAudioInput by remember { mutableStateOf<PlayerAudioInput?>(null) }
+    val latestPlayerAudioInput by rememberUpdatedState(playerAudioInput)
     var startAfterPermission by remember { mutableStateOf(false) }
+    var recognitionRestartJob by remember { mutableStateOf<Job?>(null) }
+    var playerAudioWatchdogJob by remember { mutableStateOf<Job?>(null) }
+    val latestPlayerAudioWatchdogJob by rememberUpdatedState(playerAudioWatchdogJob)
     var isListening by remember { mutableStateOf(false) }
     var liveTranscript by remember { mutableStateOf("") }
     var detectedLanguageCode by remember { mutableStateOf<String?>(null) }
-    var voiceStatus by remember { mutableStateOf("Нажмите «Начать», чтобы говорить.") }
+    var voiceStatus by remember(inPlayer) {
+        mutableStateOf(
+            if (inPlayer) "Нажмите «Начать перевод аудио», чтобы слушать канал."
+            else "Нажмите «Начать», чтобы говорить."
+        )
+    }
     var isAutoSpeaking by remember { mutableStateOf(true) }
     var isSpeakingTranslation by remember { mutableStateOf(false) }
     var ttsReady by remember { mutableStateOf(false) }
@@ -130,6 +158,14 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         }.getOrNull()
     }
 
+    DisposableEffect(playerAudioTap) {
+        onDispose {
+            latestPlayerAudioWatchdogJob?.cancel()
+            latestPlayerAudioInput?.close()
+            playerAudioTap?.stopActiveSession()
+        }
+    }
+
     val microphonePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -138,11 +174,84 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
             startAfterPermission = true
         } else {
             startAfterPermission = false
-            voiceStatus = "Для голосового перевода нужно разрешить доступ к микрофону."
+            voiceStatus = if (inPlayer) {
+                "Чтобы использовать системное распознавание аудио, разрешите доступ к микрофону."
+            } else {
+                "Для голосового перевода нужно разрешить доступ к микрофону."
+            }
+        }
+    }
+
+    fun cancelPlayerAudioWatchdog() {
+        playerAudioWatchdogJob?.cancel()
+        playerAudioWatchdogJob = null
+    }
+
+    // A finite fallback window lets services that ignore segmented-session mode still return results.
+    fun schedulePlayerAudioWatchdog() {
+        if (!playerAudioMode) return
+        cancelPlayerAudioWatchdog()
+        playerAudioWatchdogJob = scope.launch {
+            delay(PLAYER_AUDIO_SESSION_WINDOW_MS)
+            playerAudioWatchdogJob = null
+            if (!isListening || isSpeakingTranslation) return@launch
+            val audioInput = playerAudioInput ?: return@launch
+            playerAudioInput = null
+            voiceStatus = "Обрабатываю фрагмент аудио плеера…"
+            audioInput.close()
+        }
+    }
+
+    fun startPlayerAudioSession() {
+        val recognizer = speechRecognizer
+        if (recognizer == null) {
+            isListening = false
+            voiceStatus = "Служба распознавания речи не найдена на устройстве."
+            return
+        }
+        cancelPlayerAudioWatchdog()
+        playerAudioInput?.close()
+        playerAudioInput = null
+        val audioInput = runCatching { playerAudioTap?.openAudioSource() }.getOrNull()
+        if (audioInput == null) {
+            isListening = false
+            voiceStatus = "Не удалось получить звук плеера. Убедитесь, что канал воспроизводится и содержит аудио."
+            return
+        }
+
+        playerAudioInput = audioInput
+        try {
+            detectedLanguageCode = null
+            liveTranscript = ""
+            recognizer.startListening(
+                createSpeechRecognitionIntent(
+                    context,
+                    sourceLanguage,
+                    autoDetectionAvailable,
+                    audioInput
+                )
+            )
+            voiceStatus = if (sourceLanguage == TranslationLanguage.AUTO && autoDetectionAvailable) {
+                "Слушаю звук плеера. Язык определяется автоматически…"
+            } else {
+                "Перевожу звук плеера с языка «${sourceLanguage.label}»…"
+            }
+            schedulePlayerAudioWatchdog()
+        } catch (_: Exception) {
+            cancelPlayerAudioWatchdog()
+            audioInput.close()
+            playerAudioInput = null
+            isListening = false
+            voiceStatus = "Не удалось запустить распознавание аудио плеера."
         }
     }
 
     fun startRecognitionSession() {
+        if (playerAudioMode) {
+            startPlayerAudioSession()
+            return
+        }
+
         val recognizer = speechRecognizer
         if (recognizer == null) {
             isListening = false
@@ -168,6 +277,12 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
     }
 
     fun startVoiceTranslation() {
+        if (inPlayer && !playerAudioMode) {
+            isListening = false
+            voiceStatus = playerAudioUnavailableMessage
+                ?: "Прямой перевод аудио плеера недоступен на этом устройстве."
+            return
+        }
         if (!hasMicrophonePermission) {
             startAfterPermission = true
             microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -179,23 +294,35 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         }
         isListening = true
         liveTranscript = ""
-        voiceStatus = "Подключаю микрофон…"
-        startRecognitionSession()
+        if (playerAudioMode) {
+            voiceStatus = "Подключаю звук текущего плеера…"
+            startPlayerAudioSession()
+        } else {
+            voiceStatus = "Подключаю микрофон…"
+            startRecognitionSession()
+        }
     }
 
     fun stopVoiceTranslation() {
         isListening = false
         isSpeakingTranslation = false
+        recognitionRestartJob?.cancel()
+        recognitionRestartJob = null
+        cancelPlayerAudioWatchdog()
         liveTranscript = ""
         speechRecognizer?.cancel()
+        playerAudioInput?.close()
+        playerAudioInput = null
         ttsEngine?.stop()
         voiceStatus = "Прослушивание остановлено."
     }
 
     fun scheduleRecognitionRestart(waitMillis: Long = 300L) {
-        scope.launch {
+        if (recognitionRestartJob?.isActive == true) return
+        recognitionRestartJob = scope.launch {
             delay(waitMillis)
-            if (isListening) startRecognitionSession()
+            recognitionRestartJob = null
+            if (isListening && !isSpeakingTranslation) startRecognitionSession()
         }
     }
 
@@ -204,12 +331,19 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         if (index >= 0) translationLines[index] = update(translationLines[index])
     }
 
-    fun translateRecognizedPhrase(text: String, detectedTag: String?) {
-        val sourceCode = if (sourceLanguage == TranslationLanguage.AUTO) {
+    fun resolveSourceLanguageCode(detectedTag: String?): String? =
+        if (sourceLanguage == TranslationLanguage.AUTO) {
             normalizeDetectedLanguageCode(detectedTag ?: detectedLanguageCode)
         } else {
             sourceLanguage.code
         }
+
+    fun translateRecognizedPhrase(
+        text: String,
+        detectedTag: String?,
+        playerSessionEnded: Boolean = false
+    ) {
+        val sourceCode = resolveSourceLanguageCode(detectedTag)
         val sourceLabel = sourceCode
             ?.let { TranslationLanguage.fromLanguageTag(it)?.label ?: it.uppercase(Locale.ROOT) }
             ?: "язык не определён"
@@ -232,12 +366,14 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
 
         if (sourceCode == null) {
             voiceStatus = "Распознайте фразу ещё раз или выберите язык вручную."
-            scheduleRecognitionRestart()
+            if (!playerAudioMode || playerSessionEnded) scheduleRecognitionRestart()
             return
         }
 
         val speakAutomatically = isAutoSpeaking && ttsReady
-        if (!speakAutomatically) scheduleRecognitionRestart()
+        if (!speakAutomatically && (!playerAudioMode || playerSessionEnded)) {
+            scheduleRecognitionRestart()
+        }
         pendingTranslations += 1
         voiceStatus = "Перевожу распознанную фразу на русский…"
         scope.launch {
@@ -249,6 +385,10 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                     it.copy(translatedText = translation, isLoading = false, errorMessage = null)
                 }
                 if (speakAutomatically && isListening) {
+                    if (playerAudioMode) {
+                        playerAudioInput?.close()
+                        playerAudioInput = null
+                    }
                     isSpeakingTranslation = true
                     voiceStatus = "Озвучиваю перевод на русском…"
                     val speakResult = ttsEngine?.speak(
@@ -263,7 +403,11 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                         scheduleRecognitionRestart()
                     }
                 } else if (isListening) {
-                    voiceStatus = "Слушаю. Перевод появляется после каждой фразы."
+                    voiceStatus = if (playerAudioMode) {
+                        "Слушаю звук плеера. Перевод появляется после каждой фразы."
+                    } else {
+                        "Слушаю. Перевод появляется после каждой фразы."
+                    }
                 } else {
                     voiceStatus = "Перевод готов."
                 }
@@ -274,12 +418,55 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                         errorMessage = "Не удалось перевести эту фразу. Проверьте интернет и повторите."
                     )
                 }
-                voiceStatus = "Ошибка онлайн-перевода. Продолжаю слушать."
-                if (speakAutomatically) scheduleRecognitionRestart()
+                voiceStatus = if (playerAudioMode) {
+                    "Ошибка онлайн-перевода. Продолжаю слушать звук плеера."
+                } else {
+                    "Ошибка онлайн-перевода. Продолжаю слушать."
+                }
+                if (speakAutomatically) {
+                    isSpeakingTranslation = false
+                    scheduleRecognitionRestart()
+                }
             } finally {
                 pendingTranslations = (pendingTranslations - 1).coerceAtLeast(0)
             }
         }
+    }
+
+    fun processRecognitionResults(results: Bundle?, playerSessionEnded: Boolean) {
+        if (!isListening || isSpeakingTranslation) return
+        if (playerAudioMode) {
+            if (playerSessionEnded) cancelPlayerAudioWatchdog()
+            else schedulePlayerAudioWatchdog()
+        }
+
+        val phrase = results
+            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?.firstOrNull()
+            ?.trim()
+            .orEmpty()
+        liveTranscript = ""
+        if (playerAudioMode && playerSessionEnded) {
+            playerAudioInput?.close()
+            playerAudioInput = null
+        }
+        if (phrase.isBlank()) {
+            if (!playerAudioMode || playerSessionEnded) scheduleRecognitionRestart()
+            return
+        }
+
+        val detectedTag = results?.getString(DETECTED_LANGUAGE_KEY)
+            ?.takeIf { it.isNotBlank() }
+            ?: detectedLanguageCode
+        val canSpeakAutomatically = isAutoSpeaking && ttsReady
+        if (playerAudioMode && canSpeakAutomatically && resolveSourceLanguageCode(detectedTag) != null) {
+            cancelPlayerAudioWatchdog()
+            isSpeakingTranslation = true
+            speechRecognizer?.cancel()
+            playerAudioInput?.close()
+            playerAudioInput = null
+        }
+        translateRecognizedPhrase(phrase, detectedTag, playerSessionEnded)
     }
 
     fun translateManualInput() {
@@ -316,10 +503,25 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         scope.launch {
             isSpeakingTranslation = false
             if (isListening) {
-                voiceStatus = "Возобновляю прослушивание…"
+                voiceStatus = if (playerAudioMode) {
+                    "Возобновляю перевод аудио плеера…"
+                } else {
+                    "Возобновляю прослушивание…"
+                }
                 scheduleRecognitionRestart()
             }
         }
+    }
+
+    fun handlePlayerAudioFailure(message: String) {
+        cancelPlayerAudioWatchdog()
+        playerAudioInput?.close()
+        playerAudioInput = null
+        speechRecognizer?.cancel()
+        isListening = false
+        isSpeakingTranslation = false
+        liveTranscript = ""
+        voiceStatus = message
     }
 
     DisposableEffect(context) {
@@ -366,11 +568,23 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         if (recognizer != null) {
             recognizer.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    if (isListening) voiceStatus = "Слушаю… Говорите."
+                    if (isListening) {
+                        voiceStatus = if (playerAudioMode) {
+                            "Слушаю звук плеера…"
+                        } else {
+                            "Слушаю… Говорите."
+                        }
+                    }
                 }
 
                 override fun onBeginningOfSpeech() {
-                    if (isListening) voiceStatus = "Распознаю речь…"
+                    if (isListening) {
+                        voiceStatus = if (playerAudioMode) {
+                            "Распознаю речь из плеера…"
+                        } else {
+                            "Распознаю речь…"
+                        }
+                    }
                 }
 
                 override fun onRmsChanged(rmsdB: Float) = Unit
@@ -378,12 +592,53 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                 override fun onEndOfSpeech() {
-                    if (isListening) voiceStatus = "Обрабатываю фразу…"
+                    if (isListening) {
+                        voiceStatus = if (playerAudioMode) {
+                            "Обрабатываю фразу из плеера…"
+                        } else {
+                            "Обрабатываю фразу…"
+                        }
+                    }
                 }
 
                 override fun onError(error: Int) {
                     if (!isListening || isSpeakingTranslation) return
                     liveTranscript = ""
+                    if (playerAudioMode) {
+                        cancelPlayerAudioWatchdog()
+                        playerAudioInput?.close()
+                        playerAudioInput = null
+                        when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                                voiceStatus = "Речь не распознана. Продолжаю слушать звук плеера…"
+                                scheduleRecognitionRestart()
+                            }
+                            SpeechRecognizer.ERROR_NETWORK,
+                            SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                            SpeechRecognizer.ERROR_SERVER -> {
+                                voiceStatus = "Служба речи временно недоступна. Повторяю подключение…"
+                                scheduleRecognitionRestart(1_000L)
+                            }
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                                handlePlayerAudioFailure(
+                                    "Системной службе не хватает разрешения на распознавание аудио."
+                                )
+                            }
+                            SpeechRecognizer.ERROR_CLIENT -> {
+                                handlePlayerAudioFailure(
+                                    "Служба распознавания не приняла звук плеера. Нужна служба, поддерживающая аудиоисточник Android 13+."
+                                )
+                            }
+                            else -> {
+                                handlePlayerAudioFailure(
+                                    "Не удалось распознать аудио плеера (код $error). Проверьте совместимость службы речи."
+                                )
+                            }
+                        }
+                        return
+                    }
                     when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH,
                         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
@@ -409,21 +664,28 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
                 }
 
                 override fun onResults(results: Bundle?) {
-                    if (!isListening) return
-                    val phrase = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    liveTranscript = ""
-                    if (phrase.isNotBlank()) {
-                        val detectedTag = results?.getString(DETECTED_LANGUAGE_KEY)
-                            ?.takeIf { it.isNotBlank() }
-                            ?: detectedLanguageCode
-                        translateRecognizedPhrase(phrase, detectedTag)
-                    } else {
-                        scheduleRecognitionRestart()
+                    processRecognitionResults(
+                        results = results,
+                        playerSessionEnded = playerAudioMode
+                    )
+                }
+
+                override fun onSegmentResults(segmentResults: Bundle) {
+                    if (playerAudioMode) {
+                        processRecognitionResults(
+                            results = segmentResults,
+                            playerSessionEnded = false
+                        )
                     }
+                }
+
+                override fun onEndOfSegmentedSession() {
+                    if (!isListening || !playerAudioMode || isSpeakingTranslation) return
+                    cancelPlayerAudioWatchdog()
+                    playerAudioInput?.close()
+                    playerAudioInput = null
+                    voiceStatus = "Продолжаю перевод звука плеера…"
+                    scheduleRecognitionRestart()
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -452,7 +714,7 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF090D16))
             .verticalScroll(rememberScrollState())
@@ -468,7 +730,7 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
             }
             Spacer(modifier = Modifier.width(12.dp))
             Text(
-                text = "Голосовой переводчик",
+                text = if (inPlayer) "Перевод плеера" else "Голосовой переводчик",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
                 style = MaterialTheme.typography.titleLarge
@@ -476,7 +738,11 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         }
 
         Text(
-            text = "Говорите на выбранном языке — перевод будет появляться на русском после каждой фразы.",
+            text = if (inPlayer) {
+                "Перевожу звук текущего канала напрямую из плеера. Перевод появляется по мере распознавания речи."
+            } else {
+                "Говорите на выбранном языке — перевод будет появляться на русском после каждой фразы."
+            },
             color = Color(0xFFCBD5E1),
             style = MaterialTheme.typography.bodyMedium
         )
@@ -506,14 +772,7 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
 
         Button(
             onClick = {
-                if (isListening) {
-                    stopVoiceTranslation()
-                } else if (!hasMicrophonePermission) {
-                    startAfterPermission = true
-                    microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                } else {
-                    startVoiceTranslation()
-                }
+                if (isListening) stopVoiceTranslation() else startVoiceTranslation()
             },
             enabled = speechRecognizer != null,
             modifier = Modifier.fillMaxWidth()
@@ -521,17 +780,21 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
             if (isListening) {
                 Text("■  Остановить перевод")
             } else {
-                Text("🎙  Начать голосовой перевод")
+                Text(if (inPlayer) "🎧  Начать перевод аудио плеера" else "🎙  Начать голосовой перевод")
             }
         }
 
         Text(
-            text = if (speechRecognizer == null) {
-                "На устройстве не найдена системная служба распознавания речи."
-            } else {
-                voiceStatus
+            text = when {
+                playerAudioUnavailableMessage != null -> playerAudioUnavailableMessage
+                speechRecognizer == null -> "На устройстве не найдена системная служба распознавания речи."
+                else -> voiceStatus
             },
-            color = if (speechRecognizer == null) Color(0xFFFCA5A5) else Color(0xFF38BDF8),
+            color = if (playerAudioUnavailableMessage != null || speechRecognizer == null) {
+                Color(0xFFFCA5A5)
+            } else {
+                Color(0xFF38BDF8)
+            },
             style = MaterialTheme.typography.bodySmall
         )
 
@@ -801,7 +1064,11 @@ fun OnlineTranslatorScreen(onBack: () -> Unit) {
         }
 
         Text(
-            text = "Для распознавания нужен микрофон. Аудио обрабатывает системная служба речи, а распознанный текст отправляется MyMemory для перевода. Требуется интернет; не используйте конфиденциальные фразы.",
+            text = if (inPlayer) {
+                "Звук берётся из воспроизводимого аудио. Системная служба распознавания может обрабатывать его онлайн, а распознанный текст отправляется MyMemory для перевода. Требуется интернет; не используйте конфиденциальный контент. Поддержка источника аудио зависит от службы распознавания."
+            } else {
+                "Для распознавания нужен микрофон. Аудио обрабатывает системная служба речи, а распознанный текст отправляется MyMemory для перевода. Требуется интернет; не используйте конфиденциальные фразы."
+            },
             color = Color(0xFF94A3B8),
             style = MaterialTheme.typography.bodySmall
         )
@@ -853,12 +1120,20 @@ private fun LanguageSelector(
 private fun createSpeechRecognitionIntent(
     context: Context,
     sourceLanguage: TranslationLanguage,
-    autoDetectionAvailable: Boolean
+    autoDetectionAvailable: Boolean,
+    playerAudioInput: PlayerAudioInput? = null
 ): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
     putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+    playerAudioInput?.let { audioInput ->
+        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioInput.readDescriptor)
+        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, audioInput.sampleRateHz)
+        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, audioInput.channelCount)
+        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, audioInput.encoding)
+        putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+    }
     if (sourceLanguage == TranslationLanguage.AUTO && autoDetectionAvailable) {
         putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
     } else {

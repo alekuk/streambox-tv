@@ -37,7 +37,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import java.io.ByteArrayOutputStream
@@ -190,6 +194,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 fun StreamBoxScreen(
     onPlayerReady: (ExoPlayer) -> Unit,
@@ -272,6 +277,7 @@ fun StreamBoxScreen(
     var adultPlaylistStatusIsError by remember { mutableStateOf(false) }
     var showGuide by remember { mutableStateOf(false) }
     var showTranslator by remember { mutableStateOf(false) }
+    var showPlayerTranslator by remember { mutableStateOf(false) }
     var epgUrl by remember(context) { mutableStateOf(initialEpgUrl) }
     var activeEpgUrl by remember(context) { mutableStateOf(initialEpgUrl) }
     var epgLastUpdatedAtMillis by remember { mutableStateOf<Long?>(null) }
@@ -352,11 +358,29 @@ fun StreamBoxScreen(
         preferences.edit().putString(SORT_PREF_KEY, channelSort.name).apply()
     }
 
-    val exoPlayer = remember {
-        ExoPlayer.Builder(context).build().apply {
+    val playerAudioTap = remember { PlayerAudioTap() }
+    val renderersFactory = remember(context, playerAudioTap) {
+        object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(false)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(playerAudioTap.audioProcessor))
+                .build()
+        }
+    }
+    val exoPlayer = remember(context, renderersFactory) {
+        ExoPlayer.Builder(context, renderersFactory).build().apply {
             playWhenReady = true
             onPlayerReady(this)
         }
+    }
+
+    DisposableEffect(playerAudioTap) {
+        onDispose { playerAudioTap.stopActiveSession() }
     }
 
     var isPlayingState by remember { mutableStateOf(true) }
@@ -432,7 +456,7 @@ fun StreamBoxScreen(
     }
 
     // Кнопка «Назад»: закрывает отдельные меню, а из полного экрана возвращает к плееру
-    LaunchedEffect(isFullscreen, showMainMenu, showCountries, showDramas, showAdultMenu, showGuide, showTranslator) {
+    LaunchedEffect(isFullscreen, showMainMenu, showCountries, showDramas, showAdultMenu, showGuide, showTranslator, showPlayerTranslator) {
         onRegisterBackHandler {
             when {
                 showMainMenu -> {
@@ -455,6 +479,10 @@ fun StreamBoxScreen(
                     showGuide = false
                     true
                 }
+                showPlayerTranslator -> {
+                    showPlayerTranslator = false
+                    true
+                }
                 showTranslator -> {
                     showTranslator = false
                     true
@@ -470,9 +498,9 @@ fun StreamBoxScreen(
 
     // В меню, странах, IPTV, EPG и переводчике клавиши обрабатывают элементы экрана.
     // В полноэкранном режиме D-pad управляет панелью, а CH+/CH− переключают каналы.
-    LaunchedEffect(showMainMenu, showCountries, showDramas, showAdultMenu, showGuide, showTranslator, isFullscreen, showControls, filteredChannels, currentChannel) {
+    LaunchedEffect(showMainMenu, showCountries, showDramas, showAdultMenu, showGuide, showTranslator, showPlayerTranslator, isFullscreen, showControls, filteredChannels, currentChannel) {
         onRegisterRemoteKeyHandler { keyCode ->
-            if (showMainMenu || showCountries || showDramas || showAdultMenu || showGuide || showTranslator) return@onRegisterRemoteKeyHandler false
+            if (showMainMenu || showCountries || showDramas || showAdultMenu || showGuide || showTranslator || showPlayerTranslator) return@onRegisterRemoteKeyHandler false
             when (keyCode) {
                 KeyEvent.KEYCODE_CHANNEL_UP -> {
                     if (isFullscreen) showControls = true
@@ -956,6 +984,12 @@ fun StreamBoxScreen(
                                 ) {
                                     Text("PiP")
                                 }
+                                OutlinedButton(
+                                    onClick = { showPlayerTranslator = true },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("🌐 Перевод")
+                                }
                                 Button(
                                     onClick = { isFullscreen = false },
                                     modifier = Modifier.weight(1f)
@@ -966,168 +1000,211 @@ fun StreamBoxScreen(
                         }
                     }
                 }
+                if (showPlayerTranslator) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.38f))
+                    ) {
+                        OnlineTranslatorScreen(
+                            onBack = { showPlayerTranslator = false },
+                            playerAudioTap = playerAudioTap,
+                            inPlayer = true,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .widthIn(max = 520.dp)
+                                .fillMaxHeight()
+                        )
+                    }
+                }
             }
         }
 
         // Обычный экран
         else -> {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xFF090D16))
-                    .padding(12.dp)
-            ) {
-                Box(
+            Box(modifier = Modifier.fillMaxSize()) {
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .background(Color.Black)
+                        .fillMaxSize()
+                        .background(Color(0xFF090D16))
+                        .padding(12.dp)
                 ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                player = exoPlayer
-                                useController = true
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Column {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = "CH ${currentChannel.number} • ${currentChannel.name}",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Text(
-                            text = statusText,
-                            color = if (playbackError != null) Color(0xFFFCA5A5) else Color(0xFF38BDF8),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    if (playbackError != null) {
-                        OutlinedButton(
-                            onClick = { streamRetryRequest += 1 },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("↻ Повторить подключение")
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .background(Color.Black)
                     ) {
-                        Button(
-                            onClick = { showMainMenu = true },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("☰ Меню")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                isFullscreen = true
-                                showControls = true
+                        AndroidView(
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    player = exoPlayer
+                                    useController = true
+                                }
                             },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("⛶ На весь экран")
-                        }
-                        OutlinedButton(
-                            onClick = onEnterPip,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("PiP")
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Поиск канала или передачи...") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(categories) { cat ->
-                        FilterChip(
-                            selected = selectedCategory == cat,
-                            onClick = { selectedCategory = cat },
-                            label = { Text(cat) }
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
-                }
 
-                Spacer(modifier = Modifier.height(4.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(ChannelSort.values().toList()) { sort ->
-                        FilterChip(
-                            selected = channelSort == sort,
-                            onClick = { channelSort = sort },
-                            label = { Text(sort.label) }
-                        )
-                    }
-                }
+                    Spacer(modifier = Modifier.height(10.dp))
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(filteredChannels, key = { it.id }) { ch ->
-                        val isSelected = ch.id == currentChannel.id
-                        val isFav = favorites.contains(ch.id)
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { currentChannel = ch },
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (isSelected) Color(0xFF0369A1) else Color(0xFF1E293B)
+                    Column {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "CH ${currentChannel.number} • ${currentChannel.name}",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleMedium
                             )
+                            Text(
+                                text = statusText,
+                                color = if (playbackError != null) Color(0xFFFCA5A5) else Color(0xFF38BDF8),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        if (playbackError != null) {
+                            OutlinedButton(
+                                onClick = { streamRetryRequest += 1 },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("↻ Повторить подключение")
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
+                            Button(
+                                onClick = { showMainMenu = true },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("☰ Меню")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    isFullscreen = true
+                                    showControls = true
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("⛶ На весь экран")
+                            }
+                            OutlinedButton(
+                                onClick = onEnterPip,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("PiP")
+                            }
+                            OutlinedButton(
+                                onClick = { showPlayerTranslator = true },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("🌐 Перевод")
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Поиск канала или передачи...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(categories) { cat ->
+                            FilterChip(
+                                selected = selectedCategory == cat,
+                                onClick = { selectedCategory = cat },
+                                label = { Text(cat) }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(ChannelSort.values().toList()) { sort ->
+                            FilterChip(
+                                selected = channelSort == sort,
+                                onClick = { channelSort = sort },
+                                label = { Text(sort.label) }
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        items(filteredChannels, key = { it.id }) { ch ->
+                            val isSelected = ch.id == currentChannel.id
+                            val isFav = favorites.contains(ch.id)
+                            Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                    .clickable { currentChannel = ch },
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (isSelected) Color(0xFF0369A1) else Color(0xFF1E293B)
+                                )
                             ) {
-                                ChannelLogo(ch, modifier = Modifier.size(44.dp))
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "#${ch.number} ${ch.name}",
-                                        color = Color.White,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = "${ch.category} • ${ch.epg.firstOrNull()?.title ?: "Прямой эфир"}",
-                                        color = Color(0xFFCBD5E1),
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
-                                TextButton(
-                                    onClick = {
-                                        favorites = if (isFav) favorites - ch.id else favorites + ch.id
-                                    }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(if (isFav) "★" else "☆", color = Color(0xFFFBBF24))
+                                    ChannelLogo(ch, modifier = Modifier.size(44.dp))
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "#${ch.number} ${ch.name}",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "${ch.category} • ${ch.epg.firstOrNull()?.title ?: "Прямой эфир"}",
+                                            color = Color(0xFFCBD5E1),
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            favorites = if (isFav) favorites - ch.id else favorites + ch.id
+                                        }
+                                    ) {
+                                        Text(if (isFav) "★" else "☆", color = Color(0xFFFBBF24))
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+
+                if (showPlayerTranslator) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.38f))
+                    ) {
+                        OnlineTranslatorScreen(
+                            onBack = { showPlayerTranslator = false },
+                            playerAudioTap = playerAudioTap,
+                            inPlayer = true,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .widthIn(max = 520.dp)
+                                .fillMaxHeight()
+                        )
                     }
                 }
             }
