@@ -220,7 +220,7 @@ fun StreamBoxScreen(
 
     // Gemini online translation: re-translate whenever the channel or the
     // translation settings change.
-    LaunchedEffect(currentChannel.id, translateEnabled, targetLanguage, geminiApiKey, geminiModel) {
+    LaunchedEffect(currentChannel.id, currentChannel.name, currentChannel.streamUrl, translateEnabled, targetLanguage, geminiApiKey, geminiModel) {
         translatedName = null
         translatedEpg = null
         translationError = null
