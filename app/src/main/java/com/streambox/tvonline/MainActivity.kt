@@ -255,8 +255,8 @@ fun StreamBoxScreen(
     }
 
     DisposableEffect(exoPlayer) {
-        val listener = object : Player.Listener {
-            override fun onCues(cueGroup: CueGroup) {
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
                 val cueText = cueGroup.cues
                     .mapNotNull { it.text?.toString()?.trim() }
                     .filter { it.isNotEmpty() }
