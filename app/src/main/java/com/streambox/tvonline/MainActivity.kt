@@ -137,6 +137,8 @@ fun StreamBoxScreen(
     var translatedEpg by remember { mutableStateOf<String?>(null) }
     var translationError by remember { mutableStateOf<String?>(null) }
     var translating by remember { mutableStateOf(false) }
+    var liveSubtitleRaw by remember { mutableStateOf("") }
+    var liveSubtitleTranslated by remember { mutableStateOf<String?>(null) }
 
     val targetLanguages = remember {
         listOf(
@@ -252,7 +254,45 @@ fun StreamBoxScreen(
         translating = false
     }
 
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) {
+                val cueText = cueGroup.cues
+                    .mapNotNull { it.text?.toString()?.trim() }
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n")
+                liveSubtitleRaw = cueText
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            exoPlayer.removeListener(listener)
+        }
+    }
+
+    LaunchedEffect(liveSubtitleRaw, translateEnabled, targetLanguage, geminiApiKey, geminiModel) {
+        val raw = liveSubtitleRaw.trim()
+        if (raw.isEmpty()) {
+            liveSubtitleTranslated = null
+            return@LaunchedEffect
+        }
+        val agent = translator
+        if (!translateEnabled || agent == null) {
+            liveSubtitleTranslated = raw
+            return@LaunchedEffect
+        }
+        when (val res = agent.translate(raw)) {
+            is TranslationResult.Success -> liveSubtitleTranslated = res.text
+            is TranslationResult.Error -> {
+                liveSubtitleTranslated = raw
+                translationError = res.message
+            }
+        }
+    }
+
     LaunchedEffect(currentChannel) {
+        liveSubtitleRaw = ""
+        liveSubtitleTranslated = null
         val item = MediaItem.Builder()
             .setUri(currentChannel.streamUrl)
             .setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -310,6 +350,22 @@ fun StreamBoxScreen(
                 },
                 modifier = Modifier.fillMaxSize()
             )
+            liveSubtitleTranslated?.takeIf { it.isNotBlank() }?.let { subtitle ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 12.dp, vertical = 18.dp)
+                        .background(Color(0xCC000000))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = subtitle,
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
