@@ -141,6 +141,8 @@ fun StreamBoxScreen(
     var liveSubtitleRaw by remember { mutableStateOf("") }
     var liveSubtitleTranslated by remember { mutableStateOf<String?>(null) }
     var audioTranslateEnabled by remember { mutableStateOf(false) }
+    var ttsEnabled by remember { mutableStateOf(false) }
+    var lastSpokenText by remember { mutableStateOf("") }
     val audioBusy = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
     val audioConfigRef = rememberUpdatedState(
@@ -343,9 +345,65 @@ fun StreamBoxScreen(
         }
     }
 
+    val ttsRef = remember { mutableStateOf<android.speech.tts.TextToSpeech?>(null) }
+    DisposableEffect(context) {
+        var engine: android.speech.tts.TextToSpeech? = null
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        engine = android.speech.tts.TextToSpeech(context) { status ->
+            if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                engine?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        mainHandler.post { exoPlayer.volume = 0.2f }
+                    }
+                    override fun onDone(utteranceId: String?) {
+                        mainHandler.post { exoPlayer.volume = 1.0f }
+                    }
+                    override fun onError(utteranceId: String?) {
+                        mainHandler.post { exoPlayer.volume = 1.0f }
+                    }
+                })
+                ttsRef.value = engine
+            }
+        }
+        onDispose {
+            engine?.stop()
+            engine?.shutdown()
+            ttsRef.value = null
+            exoPlayer.volume = 1.0f
+        }
+    }
+
+    LaunchedEffect(liveSubtitleTranslated, ttsEnabled, targetLanguage) {
+        val text = liveSubtitleTranslated?.trim().orEmpty()
+        val engine = ttsRef.value
+        if (!ttsEnabled || engine == null || text.isBlank() || text == lastSpokenText) return@LaunchedEffect
+        val locale = when (targetLanguage) {
+            "Russian" -> java.util.Locale("ru", "RU")
+            "English" -> java.util.Locale.US
+            "Spanish" -> java.util.Locale("es", "ES")
+            "German" -> java.util.Locale.GERMANY
+            "French" -> java.util.Locale.FRANCE
+            "Chinese" -> java.util.Locale.SIMPLIFIED_CHINESE
+            "Turkish" -> java.util.Locale("tr", "TR")
+            "Arabic" -> java.util.Locale("ar")
+            else -> java.util.Locale("ru", "RU")
+        }
+        engine.language = locale
+        lastSpokenText = text
+        engine.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "streambox_tts_${System.currentTimeMillis()}")
+    }
+
+    LaunchedEffect(ttsEnabled) {
+        if (!ttsEnabled) {
+            ttsRef.value?.stop()
+            exoPlayer.volume = 1.0f
+        }
+    }
+
     LaunchedEffect(currentChannel) {
         liveSubtitleRaw = ""
         liveSubtitleTranslated = null
+        lastSpokenText = ""
         val item = MediaItem.Builder()
             .setUri(currentChannel.streamUrl)
             .setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -684,6 +742,22 @@ fun StreamBoxScreen(
                         Switch(
                             checked = audioTranslateEnabled,
                             onCheckedChange = { audioTranslateEnabled = it }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Озвучивать перевод (TTS)",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Switch(
+                            checked = ttsEnabled,
+                            onCheckedChange = { ttsEnabled = it }
                         )
                     }
                     translationError?.let {
