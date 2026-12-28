@@ -84,6 +84,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun StreamBoxScreen(
     onPlayerReady: (ExoPlayer) -> Unit,
@@ -139,6 +140,17 @@ fun StreamBoxScreen(
     var translating by remember { mutableStateOf(false) }
     var liveSubtitleRaw by remember { mutableStateOf("") }
     var liveSubtitleTranslated by remember { mutableStateOf<String?>(null) }
+    var audioTranslateEnabled by remember { mutableStateOf(false) }
+    val audioBusy = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+
+    val audioConfigRef = rememberUpdatedState(
+        GeminiConfig(
+            apiKey = geminiApiKey.trim(),
+            model = geminiModel,
+            targetLanguage = targetLanguage
+        )
+    )
+    val audioEnabledRef = rememberUpdatedState(translateEnabled && audioTranslateEnabled && geminiApiKey.trim().isNotBlank())
 
     val targetLanguages = remember {
         listOf(
@@ -203,8 +215,49 @@ fun StreamBoxScreen(
         }
     }
 
+    val audioTapProcessor = remember {
+        PcmAudioTapProcessor(chunkSeconds = 5) { wavBytes ->
+            if (!audioEnabledRef.value) return@PcmAudioTapProcessor
+            if (!audioBusy.compareAndSet(false, true)) return@PcmAudioTapProcessor
+            scope.launch {
+                try {
+                    val res = GeminiAudioTranslator.translateAudioChunk(wavBytes, audioConfigRef.value)
+                    when (res) {
+                        is TranslationResult.Success -> {
+                            if (res.text.isNotBlank()) {
+                                liveSubtitleTranslated = res.text
+                            }
+                        }
+                        is TranslationResult.Error -> {
+                            translationError = res.message
+                        }
+                    }
+                } finally {
+                    audioBusy.set(false)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(translateEnabled, audioTranslateEnabled, geminiApiKey) {
+        audioTapProcessor.enabled = translateEnabled && audioTranslateEnabled && geminiApiKey.trim().isNotBlank()
+    }
+
     val exoPlayer = remember {
-        ExoPlayer.Builder(context).build().apply {
+        val renderersFactory = object : androidx.media3.exoplayer.DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                ctx: android.content.Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): androidx.media3.exoplayer.audio.AudioSink {
+                return androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(ctx)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(audioTapProcessor))
+                    .build()
+            }
+        }
+        ExoPlayer.Builder(context, renderersFactory).build().apply {
             playWhenReady = true
             onPlayerReady(this)
         }
@@ -615,6 +668,22 @@ fun StreamBoxScreen(
                         Switch(
                             checked = translateEnabled,
                             onCheckedChange = { translateEnabled = it }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Переводить звук (ASR)",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Switch(
+                            checked = audioTranslateEnabled,
+                            onCheckedChange = { audioTranslateEnabled = it }
                         )
                     }
                     translationError?.let {
